@@ -61,6 +61,10 @@ struct _pcre_cache_entry {
 };
 
 PHPAPI ZEND_DECLARE_MODULE_GLOBALS(pcre)
+#ifdef ZTS
+ZEND_TLS_API TSRM_TLS TSRM_TLS_MODEL_ATTR zend_pcre_globals pcre_globals;
+static void *pcre_globals_tls_addr(void) { return &pcre_globals; }
+#endif
 
 #ifdef HAVE_PCRE_JIT_SUPPORT
 #define PCRE_JIT_STACK_MIN_SIZE (32 * 1024)
@@ -189,7 +193,7 @@ static void php_pcre_free(void *block, void *data)
 
 static void *php_pcre_emalloc(PCRE2_SIZE size, void *data)
 {
-	return emalloc(size);
+	return femalloc(size, /* fallible */ true);
 }
 
 static void php_pcre_efree(void *block, void *data)
@@ -410,6 +414,12 @@ static PHP_MINFO_FUNCTION(pcre)
 /* {{{ PHP_MINIT_FUNCTION(pcre) */
 static PHP_MINIT_FUNCTION(pcre)
 {
+#ifdef ZTS
+	ts_allocate_tls_id(&pcre_globals_id, pcre_globals_tls_addr, sizeof(zend_pcre_globals), (ts_allocate_ctor) PHP_GINIT(pcre), (ts_allocate_dtor) PHP_GSHUTDOWN(pcre));
+#else
+	ZEND_MODULE_GLOBALS_CTOR_N(pcre)(&pcre_globals);
+#endif
+
 #ifdef HAVE_PCRE_JIT_SUPPORT
 	if (UNEXPECTED(!pcre2_init_ok)) {
 		/* Retry. */
@@ -433,6 +443,11 @@ static PHP_MINIT_FUNCTION(pcre)
 /* {{{ PHP_MSHUTDOWN_FUNCTION(pcre) */
 static PHP_MSHUTDOWN_FUNCTION(pcre)
 {
+#ifdef ZTS
+	ts_free_id(pcre_globals_id);
+#else
+	ZEND_MODULE_GLOBALS_DTOR_N(pcre)(&pcre_globals);
+#endif
 	UNREGISTER_INI_ENTRIES();
 
 	free(php_pcre_version);
@@ -580,6 +595,8 @@ PHPAPI pcre_cache_entry* pcre_get_compiled_regex_cache_ex(zend_string *regex, bo
 	uint32_t			 coptions = 0;
 #endif
 	uint32_t			 eoptions = 0;
+	uint32_t			 all_options;
+	uint32_t			 has_backslash_c;
 	PCRE2_UCHAR	         error[128];
 	PCRE2_SIZE           erroffset;
 	int                  errnumber;
@@ -775,6 +792,22 @@ PHPAPI pcre_cache_entry* pcre_get_compiled_regex_cache_ex(zend_string *regex, bo
 
 	/* Compile pattern and display a warning if compilation failed. */
 	re = pcre2_compile((PCRE2_SPTR)pattern, pattern_len, coptions, &errnumber, &erroffset, cctx);
+
+	/* In-pattern verbs such as (*UTF) can enable PCRE2_UTF, in which \C is unsafe. */
+	if (re != NULL && !(coptions & PCRE2_NEVER_BACKSLASH_C)
+			&& pcre2_pattern_info(re, PCRE2_INFO_HASBACKSLASHC, &has_backslash_c) >= 0
+			&& has_backslash_c
+			&& pcre2_pattern_info(re, PCRE2_INFO_ALLOPTIONS, &all_options) >= 0
+			&& (all_options & PCRE2_UTF)) {
+		pcre2_code_free(re);
+		if (key != regex) {
+			zend_string_release_ex(key, 0);
+		}
+		php_error_docref(NULL, E_WARNING, "Compilation failed: using \\C is incompatible with UTF-8 mode");
+		pcre_handle_exec_error(PCRE2_ERROR_INTERNAL);
+		efree(pattern);
+		return NULL;
+	}
 
 	if (re == NULL) {
 		if (key != regex) {
@@ -1020,7 +1053,7 @@ static inline void add_offset_pair(
 }
 /* }}} */
 
-static void populate_subpat_array(
+static zend_result populate_subpat_array(
 		HashTable *subpats_ht, const char *subject, PCRE2_SIZE *offsets, zend_string **subpat_names,
 		uint32_t num_subpats, int count, const PCRE2_SPTR mark, zend_long flags) {
 	zend_long offset_capture = flags & PREG_OFFSET_CAPTURE;
@@ -1033,10 +1066,16 @@ static void populate_subpat_array(
 				add_offset_pair(
 					subpats_ht, subject, offsets[2*i], offsets[2*i+1],
 					subpat_names[i], unmatched_as_null);
+				if (ZEND_HAS_OOM()) {
+					return FAILURE;
+				}
 			}
 			if (unmatched_as_null) {
 				for (i = count; i < num_subpats; i++) {
 					add_offset_pair(subpats_ht, NULL, PCRE2_UNSET, PCRE2_UNSET, subpat_names[i], 1);
+					if (ZEND_HAS_OOM()) {
+						return FAILURE;
+					}
 				}
 			}
 		} else {
@@ -1047,6 +1086,9 @@ static void populate_subpat_array(
 					add_named(subpats_ht, subpat_names[i], &val, offsets[2*i] == PCRE2_UNSET);
 				}
 				zend_hash_next_index_insert_new(subpats_ht, &val);
+				if (ZEND_HAS_OOM()) {
+					return FAILURE;
+				}
 			}
 			if (unmatched_as_null) {
 				for (i = count; i < num_subpats; i++) {
@@ -1055,6 +1097,9 @@ static void populate_subpat_array(
 						zend_hash_add(subpats_ht, subpat_names[i], &val);
 					}
 					zend_hash_next_index_insert_new(subpats_ht, &val);
+					if (ZEND_HAS_OOM()) {
+						return FAILURE;
+					}
 				}
 			}
 		}
@@ -1063,10 +1108,16 @@ static void populate_subpat_array(
 			for (i = 0; i < count; i++) {
 				add_offset_pair(
 					subpats_ht, subject, offsets[2*i], offsets[2*i+1], NULL, unmatched_as_null);
+				if (ZEND_HAS_OOM()) {
+					return FAILURE;
+				}
 			}
 			if (unmatched_as_null) {
 				for (i = count; i < num_subpats; i++) {
 					add_offset_pair(subpats_ht, NULL, PCRE2_UNSET, PCRE2_UNSET, NULL, 1);
+					if (ZEND_HAS_OOM()) {
+						return FAILURE;
+					}
 				}
 			}
 		} else {
@@ -1074,11 +1125,17 @@ static void populate_subpat_array(
 				populate_match_value(
 					&val, subject, offsets[2*i], offsets[2*i+1], unmatched_as_null);
 				zend_hash_next_index_insert_new(subpats_ht, &val);
+				if (ZEND_HAS_OOM()) {
+					return FAILURE;
+				}
 			}
 			if (unmatched_as_null) {
 				ZVAL_NULL(&val);
 				for (i = count; i < num_subpats; i++) {
 					zend_hash_next_index_insert_new(subpats_ht, &val);
+					if (ZEND_HAS_OOM()) {
+						return FAILURE;
+					}
 				}
 			}
 		}
@@ -1088,6 +1145,7 @@ static void populate_subpat_array(
 		ZVAL_STRING(&val, (char *)mark);
 		zend_hash_str_update(subpats_ht, ZEND_STRL("MARK"), &val);
 	}
+	return ZEND_HAS_OOM() ? FAILURE : SUCCESS;
 }
 
 static void php_do_pcre_match(INTERNAL_FUNCTION_PARAMETERS, bool global) /* {{{ */
@@ -1271,6 +1329,10 @@ PHPAPI void php_pcre_match_impl(pcre_cache_entry *pce, zend_string *subject_str,
 			options, match_data, mctx);
 
 	while (1) {
+		if (ZEND_HAS_OOM()) {
+			goto oom;
+		}
+
 		/* If something has matched */
 		if (count >= 0) {
 			/* Check for too many substrings condition. */
@@ -1310,6 +1372,9 @@ matched:
 								add_offset_pair(
 									match_sets[i], subject, offsets[2*i], offsets[2*i+1],
 									NULL, unmatched_as_null);
+								if (ZEND_HAS_OOM()) {
+									goto oom;
+								}
 							}
 						} else {
 							for (int i = 0; i < count; i++) {
@@ -1317,6 +1382,9 @@ matched:
 								populate_match_value(
 									&val, subject, offsets[2*i], offsets[2*i+1], unmatched_as_null);
 								zend_hash_next_index_insert_new(match_sets[i], &val);
+								if (ZEND_HAS_OOM()) {
+									goto oom;
+								}
 							}
 						}
 						mark = pcre2_get_mark(match_data);
@@ -1349,23 +1417,33 @@ matched:
 									ZVAL_EMPTY_STRING(&tmp);
 									zend_hash_next_index_insert_new(match_sets[i], &tmp);
 								}
+								if (ZEND_HAS_OOM()) {
+									goto oom;
+								}
 							}
 						}
 					} else {
 						/* Allocate and populate the result set array */
 						mark = pcre2_get_mark(match_data);
 						array_init_size(&result_set, count + (mark ? 1 : 0));
-						populate_subpat_array(
+						zend_result result = populate_subpat_array(
 							Z_ARRVAL(result_set), subject, offsets, subpat_names,
 							num_subpats, count, mark, flags);
+						if (UNEXPECTED(result == FAILURE)) {
+							zval_ptr_dtor(&result_set);
+							goto oom;
+						}
 						/* And add it to the output array */
 						zend_hash_next_index_insert_new(Z_ARRVAL_P(subpats), &result_set);
 					}
 				} else {			/* single pattern matching */
 					/* For each subpattern, insert it into the subpatterns array. */
 					mark = pcre2_get_mark(match_data);
-					populate_subpat_array(
+					zend_result result = populate_subpat_array(
 						Z_ARRVAL_P(subpats), subject, offsets, subpat_names, num_subpats, count, mark, flags);
+					if (UNEXPECTED(result == FAILURE)) {
+						goto oom;
+					}
 					break;
 				}
 			}
@@ -1472,6 +1550,25 @@ error:
 	} else {
 		RETVAL_FALSE;
 	}
+	return;
+
+oom:
+	if (match_data != mdata) {
+		pcre2_match_data_free(match_data);
+	}
+	if (match_sets) {
+		for (uint32_t i = 0; i < num_subpats; i++) {
+			zend_array_destroy(match_sets[i]);
+		}
+		efree(match_sets);
+	}
+	if (marks) {
+		zend_array_destroy(marks);
+	}
+	if (subpats) {
+		zend_hash_clean(Z_ARRVAL_P(subpats));
+	}
+	RETURN_OOM();
 }
 /* }}} */
 
@@ -1553,20 +1650,20 @@ static bool preg_get_backref(char **str, int *backref)
 }
 
 /* Return NULL if an exception has occurred */
-static zend_string *preg_do_repl_func(zend_fcall_info *fci, zend_fcall_info_cache *fcc, const zend_string *subject, PCRE2_SIZE *offsets, zend_string **subpat_names, uint32_t num_subpats, int count, const PCRE2_SPTR mark, zend_long flags)
+static zend_string *preg_do_repl_func(zend_fcall_info_cache *fcc, const zend_string *subject, PCRE2_SIZE *offsets, zend_string **subpat_names, uint32_t num_subpats, int count, const PCRE2_SPTR mark, zend_long flags)
 {
 	zend_string *result_str = NULL;
 	zval		 retval;			/* Function return value */
 	zval	     arg;				/* Argument to pass to function */
 
 	array_init_size(&arg, count + (mark ? 1 : 0));
-	populate_subpat_array(Z_ARRVAL(arg), ZSTR_VAL(subject), offsets, subpat_names, num_subpats, count, mark, flags);
+	zend_result result = populate_subpat_array(Z_ARRVAL(arg), ZSTR_VAL(subject), offsets, subpat_names, num_subpats, count, mark, flags);
+	if (UNEXPECTED(result == FAILURE)) {
+		zval_ptr_dtor(&arg);
+		return NULL;
+	}
 
-	fci->retval = &retval;
-	fci->param_count = 1;
-	fci->params = &arg;
-	fci->consumed_args = zend_fci_consumed_arg(0);
-	zend_call_function(fci, fcc);
+	zend_call_known_fcc_ex(fcc, &retval, 1, &arg, NULL, zend_fci_consumed_arg(0));
 	zval_ptr_dtor(&arg);
 	if (EXPECTED(Z_TYPE(retval) == IS_STRING)) {
 		return Z_STR(retval);
@@ -1727,9 +1824,18 @@ matched:
 			if (new_len >= alloc_len) {
 				alloc_len = zend_safe_address_guarded(2, new_len, ZSTR_MAX_OVERHEAD) - ZSTR_MAX_OVERHEAD;
 				if (result == NULL) {
-					result = zend_string_alloc(alloc_len, 0);
+					result = zend_string_falloc(alloc_len, /* persistent */ false, /* fallible */ true);
+					if (!result) {
+						goto error;
+					}
 				} else {
-					result = zend_string_extend(result, alloc_len, 0);
+					zend_string *extended_result = zend_string_fextend(result, alloc_len, /* persistent */ false, /* fallible */ true);
+					if (!extended_result) {
+						zend_string_release(result);
+						result = NULL;
+						goto error;
+					}
+					result = extended_result;
 				}
 			}
 
@@ -1854,7 +1960,7 @@ error:
 /* }}} */
 
 static zend_string *php_pcre_replace_func_impl(pcre_cache_entry *pce, zend_string *subject_str,
-	zend_fcall_info *fci, zend_fcall_info_cache *fcc,
+	zend_fcall_info_cache *fcc,
 	size_t limit, size_t *replace_count, zend_long flags
 ) {
 	uint32_t		 options;			/* Execution options */
@@ -1952,19 +2058,30 @@ matched:
 
 			/* Use custom function to get replacement string and its length. */
 			zend_string *eval_result = preg_do_repl_func(
-				fci, fcc, subject_str, offsets, subpat_names, num_subpats, count,
+				fcc, subject_str, offsets, subpat_names, num_subpats, count,
 				pcre2_get_mark(match_data), flags);
 
-			if (UNEXPECTED(eval_result == NULL)) {
+			if (UNEXPECTED(!eval_result)) {
 				goto error;
 			}
 			new_len = zend_safe_address_guarded(1, ZSTR_LEN(eval_result) + ZSTR_MAX_OVERHEAD, new_len) -ZSTR_MAX_OVERHEAD;
 			if (new_len >= alloc_len) {
 				alloc_len = zend_safe_address_guarded(2, new_len, ZSTR_MAX_OVERHEAD) - ZSTR_MAX_OVERHEAD;
 				if (result == NULL) {
-					result = zend_string_alloc(alloc_len, 0);
+					result = zend_string_falloc(alloc_len, /* persistent */ false, /* fallible */ true);
+					if (!result) {
+						zend_string_release_ex(eval_result, 0);
+						goto error;
+					}
 				} else {
-					result = zend_string_extend(result, alloc_len, 0);
+					zend_string *extended_result = zend_string_fextend(result, alloc_len, /* persistent */ false, /* fallible */ true);
+					if (!extended_result) {
+						zend_string_release_ex(eval_result, 0);
+						zend_string_release(result);
+						result = NULL;
+						goto error;
+					}
+					result = extended_result;
 				}
 			}
 
@@ -2055,7 +2172,7 @@ error:
 
 static zend_always_inline zend_string *php_pcre_replace_func(zend_string *regex,
 							  zend_string *subject_str,
-							  zend_fcall_info *fci, zend_fcall_info_cache *fcc,
+							  zend_fcall_info_cache *fcc,
 							  size_t limit, size_t *replace_count, zend_long flags)
 {
 	pcre_cache_entry	*pce;			    /* Compiled regular expression */
@@ -2066,7 +2183,7 @@ static zend_always_inline zend_string *php_pcre_replace_func(zend_string *regex,
 		return NULL;
 	}
 	pce->refcount++;
-	result = php_pcre_replace_func_impl(pce, subject_str, fci, fcc, limit, replace_count, flags);
+	result = php_pcre_replace_func_impl(pce, subject_str, fcc, limit, replace_count, flags);
 	pce->refcount--;
 
 	return result;
@@ -2169,13 +2286,13 @@ static zend_always_inline zend_string *php_replace_in_subject(
 /* }}} */
 
 static zend_string *php_replace_in_subject_func(zend_string *regex_str, const HashTable *regex_ht,
-	zend_fcall_info *fci, zend_fcall_info_cache *fcc,
+	zend_fcall_info_cache *fcc,
 	zend_string *subject, size_t limit, size_t *replace_count, zend_long flags)
 {
 	zend_string *result;
 
 	if (regex_str) {
-		result = php_pcre_replace_func(regex_str, subject, fci, fcc, limit, replace_count, flags);
+		result = php_pcre_replace_func(regex_str, subject, fcc, limit, replace_count, flags);
 		return result;
 	} else {
 		/* If regex is an array */
@@ -2196,7 +2313,7 @@ static zend_string *php_replace_in_subject_func(zend_string *regex_str, const Ha
 			/* Do the actual replacement and put the result back into subject
 			   for further replacements. */
 			result = php_pcre_replace_func(
-				regex_entry_str, subject, fci, fcc, limit, replace_count, flags);
+				regex_entry_str, subject, fcc, limit, replace_count, flags);
 			zend_tmp_string_release(tmp_regex_entry_str);
 			zend_string_release(subject);
 			subject = result;
@@ -2211,7 +2328,7 @@ static zend_string *php_replace_in_subject_func(zend_string *regex_str, const Ha
 
 static size_t php_preg_replace_func_impl(zval *return_value,
 	zend_string *regex_str, const HashTable *regex_ht,
-	zend_fcall_info *fci, zend_fcall_info_cache *fcc,
+	zend_fcall_info_cache *fcc,
 	zend_string *subject_str, const HashTable *subject_ht, zend_long limit_val, zend_long flags)
 {
 	zend_string	*result;
@@ -2219,7 +2336,7 @@ static size_t php_preg_replace_func_impl(zval *return_value,
 
 	if (subject_str) {
 		result = php_replace_in_subject_func(
-			regex_str, regex_ht, fci, fcc, subject_str, limit_val, &replace_count, flags);
+			regex_str, regex_ht, fcc, subject_str, limit_val, &replace_count, flags);
 		if (result != NULL) {
 			RETVAL_STR(result);
 		} else {
@@ -2242,7 +2359,7 @@ static size_t php_preg_replace_func_impl(zval *return_value,
 			}
 
 			result = php_replace_in_subject_func(
-				regex_str, regex_ht, fci, fcc, subject_entry_str, limit_val, &replace_count, flags);
+				regex_str, regex_ht, fcc, subject_entry_str, limit_val, &replace_count, flags);
 			if (result != NULL) {
 				/* Add to return array */
 				zval zv;
@@ -2405,20 +2522,23 @@ PHP_FUNCTION(preg_replace_callback)
 	/* Get function parameters and do error-checking. */
 	ZEND_PARSE_PARAMETERS_START(3, 6)
 		Z_PARAM_ARRAY_HT_OR_STR(regex_ht, regex_str)
-		Z_PARAM_FUNC(fci, fcc)
+		Z_PARAM_FUNC_NO_TRAMPOLINE_FREE(fci, fcc)
 		Z_PARAM_ARRAY_HT_OR_STR(subject_ht, subject_str)
 		Z_PARAM_OPTIONAL
 		Z_PARAM_LONG(limit)
 		Z_PARAM_ZVAL(zcount)
 		Z_PARAM_LONG(flags)
-	ZEND_PARSE_PARAMETERS_END();
+	ZEND_PARSE_PARAMETERS_END_EX(goto free_trampoline);
 
 	replace_count = php_preg_replace_func_impl(return_value, regex_str, regex_ht,
-		&fci, &fcc,
+		&fcc,
 		subject_str, subject_ht, limit, flags);
 	if (zcount) {
 		ZEND_TRY_ASSIGN_REF_LONG(zcount, replace_count);
 	}
+
+free_trampoline:
+	zend_release_fcall_info_cache(&fcc);
 }
 /* }}} */
 
@@ -2454,10 +2574,6 @@ PHP_FUNCTION(preg_replace_callback_array)
 		}
 
 		zend_fcall_info_cache fcc = empty_fcall_info_cache;
-		zend_fcall_info fci = empty_fcall_info;
-		fci.size = sizeof(zend_fcall_info);
-		/* Copy potential trampoline */
-		ZVAL_COPY_VALUE(&fci.function_name, replace);
 
 		if (!zend_is_callable(replace, &fcc, NULL)) {
 			zend_argument_type_error(1, "must contain only valid callbacks");
@@ -2465,9 +2581,10 @@ PHP_FUNCTION(preg_replace_callback_array)
 		}
 
 		zval retval;
-		replace_count += php_preg_replace_func_impl(&retval, str_idx_regex, /* regex_ht */ NULL, &fci, &fcc,
+		zend_fcc_addref(&fcc);
+		replace_count += php_preg_replace_func_impl(&retval, str_idx_regex, /* regex_ht */ NULL, &fcc,
 			subject_str, subject_ht, limit, flags);
-		zend_release_fcall_info_cache(&fcc);
+		zend_fcc_dtor(&fcc);
 
 		switch (Z_TYPE(retval)) {
 			case IS_ARRAY:
@@ -2620,6 +2737,11 @@ PHPAPI void php_pcre_split_impl(const pcre_cache_entry *pce, zend_string *subjec
 			options, match_data, mctx);
 
 	while (1) {
+		if (ZEND_HAS_OOM()) {
+			PCRE_G(error_code) = PHP_PCRE_INTERNAL_ERROR;
+			break;
+		}
+
 		/* If something matched */
 		if (count >= 0) {
 			/* Check for too many substrings condition. */
@@ -3040,11 +3162,7 @@ zend_module_entry pcre_module_entry = {
 	PHP_RSHUTDOWN(pcre),
 	PHP_MINFO(pcre),
 	PHP_PCRE_VERSION,
-	PHP_MODULE_GLOBALS(pcre),
-	PHP_GINIT(pcre),
-	PHP_GSHUTDOWN(pcre),
-	NULL,
-	STANDARD_MODULE_PROPERTIES_EX
+	STANDARD_MODULE_PROPERTIES
 };
 
 #ifdef COMPILE_DL_PCRE

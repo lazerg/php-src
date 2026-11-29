@@ -55,10 +55,7 @@
  */
 typedef struct _zend_lazy_object_info {
 	union {
-		struct {
-			zend_fcall_info_cache fcc;
-			zval zv; /* ReflectionClass::getLazyInitializer() */
-		} initializer;
+		zend_fcall_info_cache initializer;
 		zend_object *instance; /* For initialized lazy proxy objects */
 	} u;
 	zend_lazy_object_flags_t flags;
@@ -74,8 +71,7 @@ static void zend_lazy_object_info_dtor_func(zval *pElement)
 		ZEND_ASSERT(info->flags & ZEND_LAZY_OBJECT_STRATEGY_PROXY);
 		zend_object_release(info->u.instance);
 	} else {
-		zval_ptr_dtor(&info->u.initializer.zv);
-		zend_fcc_dtor(&info->u.initializer.fcc);
+		zend_fcc_dtor(&info->u.initializer);
 	}
 
 	efree(info);
@@ -113,10 +109,10 @@ static zend_lazy_object_info* zend_lazy_object_get_info(const zend_object *obj)
 
 static bool zend_lazy_object_has_stale_info(const zend_object *obj)
 {
-	return zend_hash_index_find_ptr(&EG(lazy_objects_store).infos, obj->handle);
+	return zend_hash_index_find_ptr(&EG(lazy_objects_store).infos, obj->handle) != NULL;
 }
 
-zval* zend_lazy_object_get_initializer_zv(zend_object *obj)
+ZEND_API void zend_lazy_object_get_initializer_callback(zend_object *obj, zval *callback)
 {
 	ZEND_ASSERT(!zend_lazy_object_initialized(obj));
 
@@ -124,7 +120,7 @@ zval* zend_lazy_object_get_initializer_zv(zend_object *obj)
 
 	ZEND_ASSERT(!(info->flags & ZEND_LAZY_OBJECT_INITIALIZED));
 
-	return &info->u.initializer.zv;
+	zend_get_callable_zval_from_fcc(&info->u.initializer, callback);
 }
 
 static zend_fcall_info_cache* zend_lazy_object_get_initializer_fcc(const zend_object *obj)
@@ -135,7 +131,7 @@ static zend_fcall_info_cache* zend_lazy_object_get_initializer_fcc(const zend_ob
 
 	ZEND_ASSERT(!(info->flags & ZEND_LAZY_OBJECT_INITIALIZED));
 
-	return &info->u.initializer.fcc;
+	return &info->u.initializer;
 }
 
 zend_object* zend_lazy_object_get_instance(zend_object *obj)
@@ -236,7 +232,7 @@ static bool zlo_is_iterating(zend_object *object)
 /* Make object 'obj' lazy. If 'obj' is NULL, create a lazy instance of
  * class 'reflection_ce' */
 ZEND_API zend_object *zend_object_make_lazy(zend_object *obj,
-		zend_class_entry *reflection_ce, const zval *initializer_zv,
+		zend_class_entry *reflection_ce,
 		const zend_fcall_info_cache *initializer_fcc, zend_lazy_object_flags_t flags)
 {
 	ZEND_ASSERT(!(flags & ~(ZEND_LAZY_OBJECT_USER_MASK|ZEND_LAZY_OBJECT_STRATEGY_MASK)));
@@ -248,14 +244,14 @@ ZEND_API zend_object *zend_object_make_lazy(zend_object *obj,
 
 	/* Internal classes are not supported */
 	if (UNEXPECTED(reflection_ce->type == ZEND_INTERNAL_CLASS && reflection_ce != zend_standard_class_def)) {
-		zend_throw_error(NULL, "Cannot make instance of internal class lazy: %s is internal", ZSTR_VAL(reflection_ce->name));
+		zend_throw_error(NULL, "Cannot make instance of internal class lazy: %pS is internal", reflection_ce->name);
 		return NULL;
 	}
 
 	for (const zend_class_entry *parent = reflection_ce->parent; parent; parent = parent->parent) {
 		if (UNEXPECTED(parent->type == ZEND_INTERNAL_CLASS && parent != zend_standard_class_def)) {
-			zend_throw_error(NULL, "Cannot make instance of internal class lazy: %s inherits internal class %s",
-				ZSTR_VAL(reflection_ce->name), ZSTR_VAL(parent->name));
+			zend_throw_error(NULL, "Cannot make instance of internal class lazy: %pS inherits internal class %pS",
+				reflection_ce->name, parent->name);
 			return NULL;
 		}
 	}
@@ -264,11 +260,7 @@ ZEND_API zend_object *zend_object_make_lazy(zend_object *obj,
 
 	if (!obj) {
 		if (UNEXPECTED(reflection_ce->ce_flags & ZEND_ACC_UNINSTANTIABLE)) {
-			zval zobj;
-			/* Call object_init_ex() for the generated exception */
-			zend_result result = object_init_ex(&zobj, reflection_ce);
-			ZEND_ASSERT(result == FAILURE && EG(exception));
-			(void)result;
+			zend_cannot_instantiate_class(reflection_ce);
 			return NULL;
 		}
 
@@ -372,8 +364,7 @@ ZEND_API zend_object *zend_object_make_lazy(zend_object *obj,
 	}
 
 	zend_lazy_object_info *info = emalloc(sizeof(*info));
-	zend_fcc_dup(&info->u.initializer.fcc, initializer_fcc);
-	ZVAL_COPY(&info->u.initializer.zv, initializer_zv);
+	zend_fcc_dup(&info->u.initializer, initializer_fcc);
 	info->flags = flags;
 	info->lazy_properties_count = lazy_properties_count;
 	zend_lazy_object_set_info(obj, info);
@@ -514,7 +505,7 @@ static zend_object *zend_lazy_object_init_proxy(zend_object *obj)
 	zval retval;
 	zval zobj;
 	HashTable *named_params = NULL;
-	const zend_fcall_info_cache *initializer = &info->u.initializer.fcc;
+	const zend_fcall_info_cache *initializer = &info->u.initializer;
 	zend_object *instance = NULL;
 
 	ZVAL_OBJ(&zobj, obj);
@@ -526,17 +517,17 @@ static zend_object *zend_lazy_object_init_proxy(zend_object *obj)
 	}
 
 	if (UNEXPECTED(Z_TYPE(retval) != IS_OBJECT)) {
-		zend_type_error("Lazy proxy factory must return an instance of a class compatible with %s, %s returned",
-				ZSTR_VAL(obj->ce->name),
+		zend_type_error("Lazy proxy factory must return an instance of a class compatible with %pS, %s returned",
+				obj->ce->name,
 				zend_zval_value_name(&retval));
 		zval_ptr_dtor(&retval);
 		goto fail;
 	}
 
 	if (UNEXPECTED(Z_TYPE(retval) != IS_OBJECT || !zend_lazy_object_compatible(Z_OBJ(retval), obj))) {
-		zend_type_error("The real instance class %s is not compatible with the proxy class %s. The proxy must be a instance of the same class as the real instance, or a sub-class with no additional properties, and no overrides of the __destructor or __clone methods.",
+		zend_type_error("The real instance class %s is not compatible with the proxy class %pS. The proxy must be a instance of the same class as the real instance, or a sub-class with no additional properties, and no overrides of the __destructor or __clone methods.",
 				zend_zval_value_name(&retval),
-				ZSTR_VAL(obj->ce->name));
+				obj->ce->name);
 		zval_ptr_dtor(&retval);
 		goto fail;
 	}
@@ -547,8 +538,7 @@ static zend_object *zend_lazy_object_init_proxy(zend_object *obj)
 		goto fail;
 	}
 
-	zend_fcc_dtor(&info->u.initializer.fcc);
-	zval_ptr_dtor(&info->u.initializer.zv);
+	zend_fcc_dtor(&info->u.initializer);
 	info->u.instance = Z_OBJ(retval);
 	info->flags |= ZEND_LAZY_OBJECT_INITIALIZED;
 	OBJ_EXTRA_FLAGS(obj) |= IS_OBJ_LAZY_PROXY;
@@ -835,8 +825,7 @@ HashTable *zend_lazy_object_get_gc(zend_object *zobj, zval **table, int *n)
 		return NULL;
 	}
 
-	zend_get_gc_buffer_add_fcc(gc_buffer, &info->u.initializer.fcc);
-	zend_get_gc_buffer_add_zval(gc_buffer, &info->u.initializer.zv);
+	zend_get_gc_buffer_add_fcc(gc_buffer, &info->u.initializer);
 
 	/* Lazy objects may have a properties ht in two cases:
 	 * - After fetching debug infos

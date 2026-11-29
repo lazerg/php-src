@@ -138,26 +138,15 @@ static char * php_zip_make_relative_path(char *path, size_t path_len) /* {{{ */
 /* }}} */
 
 /* {{{ php_zip_file_error
- Entry error code, plus its message when message is not NULL.
- zip_error_t and its accessors only exist since libzip 1.0. */
+ Entry error code, plus its message when message is not NULL. */
 static int php_zip_file_error(struct zip_file *zf, const char **message)
 {
-#if LIBZIP_VERSION_MAJOR < 1
-	int zep, syp;
-
-	zip_file_error_get(zf, &zep, &syp);
-	if (message) {
-		*message = zip_file_strerror(zf);
-	}
-	return zep;
-#else
 	zip_error_t *err = zip_file_get_error(zf);
 
 	if (message) {
 		*message = zip_error_strerror(err);
 	}
 	return zip_error_code_zip(err);
-#endif
 }
 /* }}} */
 
@@ -442,7 +431,7 @@ static zend_result php_zip_parse_options(HashTable *options, zip_options *opts)
 				zend_type_error("Option \"comp_flags\" must be of type int, %s given", zend_zval_value_name(option));
 				return FAILURE;
 			}
-			if (tmp < 0 || tmp > USHRT_MAX) {
+			if (!ZEND_IN_RANGE_OF(tmp, unsigned short)) {
 				php_error_docref(NULL, E_WARNING, "Option \"comp_flags\" must be between 0 and %u", USHRT_MAX);
 			}
 			opts->comp_flags = (zip_uint32_t)tmp;
@@ -659,9 +648,12 @@ static bool php_zipobj_close(ze_zip_object *obj, zend_string **out_str) /* {{{ *
 	if (intern) {
 		archive->close = true;
 		int err = zip_close(intern);
-		archive->close = false;
 		if (err) {
-			php_error_docref(NULL, E_WARNING, "%s", zip_strerror(intern));
+			zend_try {
+				php_error_docref(NULL, E_WARNING, "%s", zip_strerror(intern));
+			} zend_catch {
+				archive->bailout_callback = true;
+			} zend_end_try();
 			/* Save error for property reader */
 			zip_error_t *ziperr = zip_get_error(intern);
 			obj->err_zip = zip_error_code_zip(ziperr);
@@ -698,6 +690,7 @@ static bool php_zipobj_close(ze_zip_object *obj, zend_string **out_str) /* {{{ *
 
 	if (archive) {
 		archive->za = NULL;
+		archive->close = false;
 		bailout = archive->bailout_callback;
 		archive->bailout_callback = false;
 		obj->archive = NULL;
@@ -1022,7 +1015,7 @@ static zval *php_zip_write_property(zend_object *object, zend_string *name, zval
 	}
 
 	if (hnd != NULL) {
-		zend_throw_error(NULL, "Cannot write read-only property %s::$%s", ZSTR_VAL(object->ce->name), ZSTR_VAL(name));
+		zend_throw_error(NULL, "Cannot write read-only property %pS::$%pS", object->ce->name, name);
 		return &EG(error_zval);
 	}
 
@@ -1128,6 +1121,10 @@ static void php_zip_progress_callback_free(void *ptr)
 {
 	php_zip_archive *archive = ptr;
 
+	if (UNEXPECTED(!EG(active) || archive->bailout_callback)) {
+		return;
+	}
+
 	if (ZEND_FCC_INITIALIZED(archive->progress_callback)) {
 		zend_fcc_dtor(&archive->progress_callback);
 	}
@@ -1138,6 +1135,10 @@ static void php_zip_progress_callback_free(void *ptr)
 static void php_zip_cancel_callback_free(void *ptr)
 {
 	php_zip_archive *archive = ptr;
+
+	if (UNEXPECTED(!EG(active) || archive->bailout_callback)) {
+		return;
+	}
 
 	if (ZEND_FCC_INITIALIZED(archive->cancel_callback)) {
 		zend_fcc_dtor(&archive->cancel_callback);
@@ -1169,9 +1170,19 @@ bool php_zip_archive_release(php_zip_archive *archive)
 	}
 
 	if (archive->za) {
-		if (zip_close(archive->za) != 0) {
+		/* Guard against a re-entrant close() or open() from a progress/cancel
+		 * callback fired during zip_close(), which would run a nested zip_close()
+		 * on the same archive (see php_zipobj_close()). */
+		archive->close = true;
+		int err = zip_close(archive->za);
+		if (err != 0) {
 			if (!archive->bailout_callback) {
-				php_error_docref(NULL, E_WARNING, "Cannot destroy the zip context: %s", zip_strerror(archive->za));
+				/* An error handler that throws during shutdown bails out. */
+				zend_try {
+					php_error_docref(NULL, E_WARNING, "Cannot destroy the zip context: %s", zip_strerror(archive->za));
+				} zend_catch {
+					archive->bailout_callback = true;
+				} zend_end_try();
 			}
 			zip_discard(archive->za);
 		}
@@ -1715,6 +1726,10 @@ PHP_METHOD(ZipArchive, setPassword)
 
 	ZIP_FROM_OBJECT(intern, self);
 
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
+
 	if (password_len < 1) {
 		RETURN_FALSE;
 	}
@@ -1793,8 +1808,8 @@ PHP_METHOD(ZipArchive, __serialize)
 	ZEND_PARSE_PARAMETERS_NONE();
 
 	zend_throw_exception_ex(NULL, 0,
-		"Serialization of '%s' is not allowed, override __serialize() and __unserialize() to implement it",
-		ZSTR_VAL(Z_OBJCE_P(ZEND_THIS)->name));
+		"Serialization of '%pS' is not allowed, override __serialize() and __unserialize() to implement it",
+		Z_OBJCE_P(ZEND_THIS)->name);
 }
 
 PHP_METHOD(ZipArchive, __unserialize)
@@ -1808,8 +1823,8 @@ PHP_METHOD(ZipArchive, __unserialize)
 	(void) data;
 
 	zend_throw_exception_ex(NULL, 0,
-		"Unserialization of '%s' is not allowed, override __serialize() and __unserialize() to implement it",
-		ZSTR_VAL(Z_OBJCE_P(ZEND_THIS)->name));
+		"Unserialization of '%pS' is not allowed, override __serialize() and __unserialize() to implement it",
+		Z_OBJCE_P(ZEND_THIS)->name);
 }
 
 /* {{{ clear the internal status */
@@ -1877,6 +1892,10 @@ PHP_METHOD(ZipArchive, addEmptyDir)
 
 	ZIP_FROM_OBJECT(intern, self);
 
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
+
 	if (dirname_len<1) {
 		RETURN_FALSE;
 	}
@@ -1929,6 +1948,10 @@ static void php_zip_add_from_pattern(INTERNAL_FUNCTION_PARAMETERS, int type) /* 
 		RETURN_THROWS();
 	}
 	if (options && zend_hash_num_elements(options) > 0 && (php_zip_parse_options(options, &opts) == FAILURE)) {
+		RETURN_THROWS();
+	}
+
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
 		RETURN_THROWS();
 	}
 
@@ -2066,6 +2089,10 @@ PHP_METHOD(ZipArchive, addFile)
 		entry_name_len = ZSTR_LEN(filename);
 	}
 
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
+
 	RETURN_BOOL(php_zip_add_file(Z_ZIP_P(self), ZSTR_VAL(filename), ZSTR_LEN(filename),
 			entry_name, entry_name_len, offset_start, offset_len, -1, flags) == SUCCESS);
 }
@@ -2095,6 +2122,10 @@ PHP_METHOD(ZipArchive, replaceFile)
 		RETURN_THROWS();
 	}
 
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
+
 	RETURN_BOOL(php_zip_add_file(Z_ZIP_P(self), ZSTR_VAL(filename), ZSTR_LEN(filename),
 			NULL, 0, offset_start, offset_len, index, flags) == SUCCESS);
 }
@@ -2118,6 +2149,10 @@ PHP_METHOD(ZipArchive, addFromString)
 	}
 
 	ZIP_FROM_OBJECT(intern, self);
+
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
 
 	ze_obj = Z_ZIP_P(self);
 	zs = php_zip_create_string_source(buffer, NULL, NULL);
@@ -2249,6 +2284,10 @@ PHP_METHOD(ZipArchive, setArchiveComment)
 
 	ZIP_FROM_OBJECT(intern, self);
 
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
+
 	if (comment_len > 0xffff) {
 		zend_argument_value_error(1, "must be less than 65535 bytes");
 		RETURN_THROWS();
@@ -2293,6 +2332,10 @@ PHP_METHOD(ZipArchive, setArchiveFlag)
 
 	ZIP_FROM_OBJECT(intern, self);
 
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
+
 	RETURN_BOOL(zip_set_archive_flag(intern, flag, (int)value) == 0);
 }
 
@@ -2332,6 +2375,10 @@ PHP_METHOD(ZipArchive, setCommentName)
 
 	ZIP_FROM_OBJECT(intern, self);
 
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
+
 	if (comment_len > 0xffff) {
 		zend_argument_value_error(2, "must be less than 65535 bytes");
 		RETURN_THROWS();
@@ -2362,6 +2409,10 @@ PHP_METHOD(ZipArchive, setCommentIndex)
 	}
 
 	ZIP_FROM_OBJECT(intern, self);
+
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
 
 	if (comment_len > 0xffff) {
 		zend_argument_value_error(2, "must be less than 65535 bytes");
@@ -2395,6 +2446,10 @@ PHP_METHOD(ZipArchive, setExternalAttributesName)
 
 	ZIP_FROM_OBJECT(intern, self);
 
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
+
 	if (name_len == 0) {
 		zend_argument_must_not_be_empty_error(1);
 		RETURN_THROWS();
@@ -2424,6 +2479,10 @@ PHP_METHOD(ZipArchive, setExternalAttributesIndex)
 	}
 
 	ZIP_FROM_OBJECT(intern, self);
+
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
 
 	PHP_ZIP_STAT_INDEX(intern, index, 0, sb);
 	RETURN_BOOL(zip_file_set_external_attributes(intern, (zip_uint64_t)index,
@@ -2514,6 +2573,10 @@ PHP_METHOD(ZipArchive, setEncryptionName)
 
 	ZIP_FROM_OBJECT(intern, self);
 
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
+
 	if (name_len == 0) {
 		zend_argument_must_not_be_empty_error(1);
 		RETURN_THROWS();
@@ -2544,6 +2607,10 @@ PHP_METHOD(ZipArchive, setEncryptionIndex)
 	}
 
 	ZIP_FROM_OBJECT(intern, self);
+
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
 
 	RETURN_BOOL(php_zip_file_set_encryption(intern, index, method, password));
 }
@@ -2633,13 +2700,18 @@ PHP_METHOD(ZipArchive, setCompressionName)
 		RETURN_THROWS();
 	}
 
-	if (comp_flags < 0 || comp_flags > USHRT_MAX) {
+	if (!ZEND_IN_RANGE_OF(comp_flags, unsigned short)) {
 		// comp_flags is cast down accordingly in libzip, zip_entry_t compression_level is of zip_uint16_t
 		zend_argument_value_error(3, "must be between 0 and %u", USHRT_MAX);
 		RETURN_THROWS();
 	}
 
 	ZIP_FROM_OBJECT(intern, this);
+
+	if (php_zipobj_closing(Z_ZIP_P(this))) {
+		RETURN_THROWS();
+	}
+
 	idx = zip_name_locate(intern, name, 0);
 
 	if (idx < 0) {
@@ -2673,13 +2745,17 @@ PHP_METHOD(ZipArchive, setCompressionIndex)
 		RETURN_THROWS();
 	}
 
-	if (comp_flags < 0 || comp_flags > USHRT_MAX) {
+	if (!ZEND_IN_RANGE_OF(comp_flags, unsigned short)) {
 		// comp_flags is cast down accordingly in libzip, zip_entry_t compression_level is of zip_uint16_t
 		zend_argument_value_error(3, "must be between 0 and %u", USHRT_MAX);
 		RETURN_THROWS();
 	}
 
 	ZIP_FROM_OBJECT(intern, this);
+
+	if (php_zipobj_closing(Z_ZIP_P(this))) {
+		RETURN_THROWS();
+	}
 
 	RETURN_BOOL(zip_set_file_compression(intern, (zip_uint64_t)index,
 			(zip_int32_t)comp_method, (zip_uint32_t)comp_flags) == 0);
@@ -2708,6 +2784,10 @@ PHP_METHOD(ZipArchive, setMtimeName)
 
 	ZIP_FROM_OBJECT(intern, this);
 
+	if (php_zipobj_closing(Z_ZIP_P(this))) {
+		RETURN_THROWS();
+	}
+
 	idx = zip_name_locate(intern, name, 0);
 
 	if (idx < 0) {
@@ -2734,6 +2814,10 @@ PHP_METHOD(ZipArchive, setMtimeIndex)
 
 	ZIP_FROM_OBJECT(intern, this);
 
+	if (php_zipobj_closing(Z_ZIP_P(this))) {
+		RETURN_THROWS();
+	}
+
 	RETURN_BOOL(zip_file_set_mtime(intern, (zip_uint64_t)index,
 			(time_t)mtime, (zip_uint32_t)flags) == 0);
 }
@@ -2751,6 +2835,10 @@ PHP_METHOD(ZipArchive, deleteIndex)
 	}
 
 	ZIP_FROM_OBJECT(intern, self);
+
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
 
 	if (index < 0) {
 		RETURN_FALSE;
@@ -2778,6 +2866,10 @@ PHP_METHOD(ZipArchive, deleteName)
 	}
 
 	ZIP_FROM_OBJECT(intern, self);
+
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
 
 	PHP_ZIP_STAT_PATH(intern, name, name_len, 0, sb);
 
@@ -2809,6 +2901,10 @@ PHP_METHOD(ZipArchive, renameIndex)
 
 	ZIP_FROM_OBJECT(intern, self);
 
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
+
 	RETURN_BOOL(zip_file_rename(intern, index, (const char *)new_name, 0) == 0);
 }
 /* }}} */
@@ -2827,6 +2923,10 @@ PHP_METHOD(ZipArchive, renameName)
 	}
 
 	ZIP_FROM_OBJECT(intern, self);
+
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
 
 	if (new_name_len == 0) {
 		zend_argument_must_not_be_empty_error(2);
@@ -2856,6 +2956,10 @@ PHP_METHOD(ZipArchive, unchangeIndex)
 
 	ZIP_FROM_OBJECT(intern, self);
 
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
+
 	RETURN_BOOL(zip_unchange(intern, index) == 0);
 }
 /* }}} */
@@ -2879,6 +2983,10 @@ PHP_METHOD(ZipArchive, unchangeName)
 
 	ZIP_FROM_OBJECT(intern, self);
 
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
+
 	PHP_ZIP_STAT_PATH(intern, name, name_len, 0, sb);
 
 	RETURN_BOOL(zip_unchange(intern, sb.index) == 0);
@@ -2895,6 +3003,10 @@ PHP_METHOD(ZipArchive, unchangeAll)
 
 	ZIP_FROM_OBJECT(intern, self);
 
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
+
 	RETURN_BOOL(zip_unchange_all(intern) == 0);
 }
 /* }}} */
@@ -2908,6 +3020,10 @@ PHP_METHOD(ZipArchive, unchangeArchive)
 	ZEND_PARSE_PARAMETERS_NONE();
 
 	ZIP_FROM_OBJECT(intern, self);
+
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
 
 	RETURN_BOOL(zip_unchange_archive(intern) == 0);
 }
@@ -3131,6 +3247,10 @@ static void php_zip_get_stream(INTERNAL_FUNCTION_PARAMETERS, int type, bool acce
 
 	ZIP_FROM_OBJECT(intern, self);
 
+	if (php_zipobj_closing(Z_ZIP_P(self))) {
+		RETURN_THROWS();
+	}
+
 	if (type) {
 		PHP_ZIP_STAT_PATH(intern, ZSTR_VAL(filename), ZSTR_LEN(filename), flags, sb);
 	} else {
@@ -3202,6 +3322,10 @@ PHP_METHOD(ZipArchive, registerProgressCallback)
 	intern = php_zip_object_za(obj);
 	if (!intern) {
 		zend_value_error("Invalid or uninitialized Zip object");
+		zend_release_fcall_info_cache(&fcc);
+		RETURN_THROWS();
+	}
+	if (php_zipobj_closing(obj)) {
 		zend_release_fcall_info_cache(&fcc);
 		RETURN_THROWS();
 	}
@@ -3280,6 +3404,10 @@ PHP_METHOD(ZipArchive, registerCancelCallback)
 		zend_release_fcall_info_cache(&fcc);
 		RETURN_THROWS();
 	}
+	if (php_zipobj_closing(obj)) {
+		zend_release_fcall_info_cache(&fcc);
+		RETURN_THROWS();
+	}
 	archive = obj->archive;
 
 	/* register */
@@ -3321,7 +3449,7 @@ PHP_METHOD(ZipArchive, isEncryptionMethodSupported)
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "l|b", &method, &enc) == FAILURE) {
 		return;
 	}
-	if (method < 0 || method > USHRT_MAX) {
+	if (!ZEND_IN_RANGE_OF(method, unsigned short)) {
 		zend_argument_value_error(1, "must be between 0 and %u", USHRT_MAX);
 		RETURN_THROWS();
 	}

@@ -20,10 +20,8 @@
 #include "../intl_convertcpp.h"
 #include "formatter_class.h"
 
-extern "C" {
 #include "php_intl.h"
 #include "intl_convert.h"
-}
 
 #define FORMATTER_UNUM(nfo) reinterpret_cast<UNumberFormat*>(FORMATTER_OBJECT(nfo))
 
@@ -45,7 +43,7 @@ U_CFUNC PHP_FUNCTION( numfmt_get_attribute )
 	/* Fetch the object. */
 	FORMATTER_METHOD_FETCH_OBJECT;
 
-	switch(attribute) {
+	switch(lattribute) {
 		case UNUM_PARSE_INT_ONLY:
 		case UNUM_GROUPING_USED:
 		case UNUM_DECIMAL_ALWAYS_SHOWN:
@@ -149,7 +147,7 @@ U_CFUNC PHP_FUNCTION( numfmt_set_attribute )
 
 	UNumberFormatAttribute attribute = static_cast<UNumberFormatAttribute>(lattribute);
 
-	switch(attribute) {
+	switch(lattribute) {
 		case UNUM_PARSE_INT_ONLY:
 		case UNUM_GROUPING_USED:
 		case UNUM_DECIMAL_ALWAYS_SHOWN:
@@ -181,6 +179,7 @@ U_CFUNC PHP_FUNCTION( numfmt_set_attribute )
 
 	INTL_METHOD_CHECK_STATUS( nfo, "Error setting attribute value" );
 
+	nfo->configuration_version++;
 	RETURN_TRUE;
 }
 /* }}} */
@@ -212,6 +211,7 @@ U_CFUNC PHP_FUNCTION( numfmt_set_text_attribute )
 	unum_setTextAttribute(FORMATTER_UNUM(nfo), static_cast<UNumberFormatTextAttribute>(attribute), svalue.getBuffer(), svalue.length(), &INTL_DATA_ERROR_CODE(nfo));
 	INTL_METHOD_CHECK_STATUS( nfo, "Error setting text attribute" );
 
+	nfo->configuration_version++;
 	RETURN_TRUE;
 }
 /* }}} */
@@ -232,12 +232,12 @@ U_CFUNC PHP_FUNCTION( numfmt_get_symbol )
 		RETURN_THROWS();
 	}
 
-	UNumberFormatSymbol symbol = static_cast<UNumberFormatSymbol>(lsymbol);
-
-	if (UNEXPECTED(symbol >= UNUM_FORMAT_SYMBOL_COUNT || symbol < 0)) {
+	if (UNEXPECTED(lsymbol < 0 || lsymbol >= UNUM_FORMAT_SYMBOL_COUNT)) {
 		intl_error_set( NULL, U_ILLEGAL_ARGUMENT_ERROR,	"invalid symbol value");
 		RETURN_FALSE;
 	}
+
+	UNumberFormatSymbol symbol = static_cast<UNumberFormatSymbol>(lsymbol);
 
 	/* Fetch the object. */
 	FORMATTER_METHOD_FETCH_OBJECT;
@@ -274,12 +274,12 @@ U_CFUNC PHP_FUNCTION( numfmt_set_symbol )
 		RETURN_THROWS();
 	}
 
-	UNumberFormatSymbol symbol = static_cast<UNumberFormatSymbol>(lsymbol);
-
-	if (UNEXPECTED(symbol >= UNUM_FORMAT_SYMBOL_COUNT || symbol < 0)) {
+	if (UNEXPECTED(lsymbol < 0 || lsymbol >= UNUM_FORMAT_SYMBOL_COUNT)) {
 		intl_error_set( NULL, U_ILLEGAL_ARGUMENT_ERROR,	"invalid symbol value");
 		RETURN_FALSE;
 	}
+
+	UNumberFormatSymbol symbol = static_cast<UNumberFormatSymbol>(lsymbol);
 
 	/* Fetch the object. */
 	FORMATTER_METHOD_FETCH_OBJECT;
@@ -293,6 +293,7 @@ U_CFUNC PHP_FUNCTION( numfmt_set_symbol )
 	unum_setSymbol(FORMATTER_UNUM(nfo), symbol, svalue.getBuffer(), svalue.length(), &INTL_DATA_ERROR_CODE(nfo));
 	INTL_METHOD_CHECK_STATUS( nfo, "Error setting symbol value" );
 
+	nfo->configuration_version++;
 	RETURN_TRUE;
 }
 /* }}} */
@@ -363,6 +364,7 @@ U_CFUNC PHP_FUNCTION( numfmt_set_pattern )
 		RETURN_FALSE;
 	}
 
+	nfo->configuration_version++;
 	RETURN_TRUE;
 }
 /* }}} */

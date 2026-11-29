@@ -23,50 +23,13 @@
 #include "formatter_class.h"
 #include "formatter_format.h"
 
-extern "C" {
 #include "php_intl.h"
-}
+#include "intl_convert.h"
 
 #include <locale.h>
 #include <memory>
 
 #define ICU_LOCALE_BUG 1
-
-static bool numfmt_utf8_offset_to_utf16(const char *str, size_t str_len, int32_t *position, UErrorCode *status)
-{
-	int32_t utf16_position;
-
-	if (*position < 0 || (size_t) *position > str_len) {
-		return true;
-	}
-
-	*status = U_ZERO_ERROR;
-	u_strFromUTF8(nullptr, 0, &utf16_position, str, *position, status);
-	if (*status != U_BUFFER_OVERFLOW_ERROR && U_FAILURE(*status)) {
-		return false;
-	}
-	*status = U_ZERO_ERROR;
-
-	*position = utf16_position;
-	return true;
-}
-
-static int32_t numfmt_utf16_offset_to_utf8(const icu::UnicodeString &str, int32_t position)
-{
-	int32_t utf8_position;
-	UErrorCode status = U_ZERO_ERROR;
-
-	if (position < 0 || position > str.length()) {
-		return position;
-	}
-
-	u_strToUTF8(nullptr, 0, &utf8_position, str.getBuffer(), position, &status);
-	if (status != U_BUFFER_OVERFLOW_ERROR && U_FAILURE(status)) {
-		return position;
-	}
-
-	return utf8_position;
-}
 
 /* {{{ Parse a number. */
 U_CFUNC PHP_FUNCTION( numfmt_parse )
@@ -88,7 +51,7 @@ U_CFUNC PHP_FUNCTION( numfmt_parse )
 
 	if (zposition) {
 		zend_long long_position = zval_get_long(zposition);
-		if (UNEXPECTED(long_position < INT32_MIN || long_position > INT32_MAX)) {
+		if (!ZEND_IN_RANGE_OF(long_position, int32_t)) {
 			zend_argument_value_error(hasThis() ? 3 : 4, "must be between %d and %d", INT32_MIN, INT32_MAX);
 			RETURN_THROWS();
 		}
@@ -102,7 +65,7 @@ U_CFUNC PHP_FUNCTION( numfmt_parse )
 	icu::UnicodeString ustr;
 	intl_stringFromChar(ustr, str, str_len, &INTL_DATA_ERROR_CODE(nfo));
 	INTL_METHOD_CHECK_STATUS( nfo, "String conversion to UTF-16 failed" );
-	if (zposition && !numfmt_utf8_offset_to_utf16(str, str_len, &position, &INTL_DATA_ERROR_CODE(nfo))) {
+	if (zposition && !intl_convert_utf8_offset_to_utf16(str, str_len, &position, &INTL_DATA_ERROR_CODE(nfo))) {
 		INTL_METHOD_CHECK_STATUS(nfo, "Invalid UTF-8 offset");
 	}
 
@@ -132,7 +95,7 @@ U_CFUNC PHP_FUNCTION( numfmt_parse )
 					case FORMAT_TYPE_INT64:
 					{
 						int64_t val64 = result.getInt64(INTL_DATA_ERROR_CODE(nfo));
-						if(val64 > ZEND_LONG_MAX || val64 < ZEND_LONG_MIN) {
+						if(!ZEND_IN_RANGE_OF(val64, zend_long)) {
 							RETVAL_DOUBLE(val64);
 						} else {
 							RETVAL_LONG((zend_long)val64);
@@ -162,7 +125,7 @@ U_CFUNC PHP_FUNCTION( numfmt_parse )
 	}
 
 	if (zposition) {
-		position = numfmt_utf16_offset_to_utf8(ustr, position);
+		position = intl_convert_utf16_offset_to_utf8(ustr.getBuffer(), ustr.length(), position);
 		ZEND_TRY_ASSIGN_REF_LONG(zposition, position);
 	}
 
@@ -203,12 +166,12 @@ U_CFUNC PHP_FUNCTION( numfmt_parse_currency )
 
 	if (zposition) {
 		zend_long long_position = zval_get_long(zposition);
-		if (UNEXPECTED(long_position < INT32_MIN || long_position > INT32_MAX)) {
+		if (!ZEND_IN_RANGE_OF(long_position, int32_t)) {
 			zend_argument_value_error(hasThis() ? 3 : 4, "must be between %d and %d", INT32_MIN, INT32_MAX);
 			RETURN_THROWS();
 		}
 		position = (int32_t) long_position;
-		if (!numfmt_utf8_offset_to_utf16(str, str_len, &position, &INTL_DATA_ERROR_CODE(nfo))) {
+		if (!intl_convert_utf8_offset_to_utf16(str, str_len, &position, &INTL_DATA_ERROR_CODE(nfo))) {
 			INTL_METHOD_CHECK_STATUS(nfo, "Invalid UTF-8 offset");
 		}
 	}
@@ -222,7 +185,7 @@ U_CFUNC PHP_FUNCTION( numfmt_parse_currency )
 	}
 
 	if(zposition) {
-		position = numfmt_utf16_offset_to_utf8(ustr, pp.getIndex());
+		position = intl_convert_utf16_offset_to_utf8(ustr.getBuffer(), ustr.length(), pp.getIndex());
 		ZEND_TRY_ASSIGN_REF_LONG(zposition, position);
 	}
 

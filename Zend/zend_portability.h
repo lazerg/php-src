@@ -58,6 +58,8 @@ extern "C++" {
 /* Make the atomic types used by Zend available to C++ extensions. */
 using std::atomic_bool;
 using std::atomic_int;
+using std::atomic_thread_fence;
+using std::memory_order_acquire;
 }
 #else
 # if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 201112L
@@ -86,8 +88,6 @@ using std::atomic_int;
 #if defined(ZEND_WIN32) && !defined(__clang__)
 #include <intrin.h>
 #endif
-
-#include "zend_range_check.h"
 
 /* GCC x.y.z supplies __GNUC__ = x and __GNUC_MINOR__ = y */
 #ifdef __GNUC__
@@ -308,7 +308,9 @@ char *alloca();
 # define ZEND_ATTRIBUTE_PTR_FORMAT(type, idx, first)
 #endif
 
-#if ZEND_GCC_VERSION >= 3001 || __has_attribute(deprecated)
+#if __STDC_VERSION__ >= 202311L || (defined(__cplusplus) && __cplusplus >= 201402L)
+# define ZEND_ATTRIBUTE_DEPRECATED [[deprecated]]
+#elif ZEND_GCC_VERSION >= 3001 || __has_attribute(deprecated)
 # define ZEND_ATTRIBUTE_DEPRECATED  __attribute__((deprecated))
 #elif defined(ZEND_WIN32)
 # define ZEND_ATTRIBUTE_DEPRECATED  __declspec(deprecated)
@@ -400,6 +402,12 @@ char *alloca();
 #define ZEND_ELEMENT_COUNT(m)
 #endif
 
+#if __STDC_VERSION__ >= 202311L
+# define ZEND_TYPEOF(x) typeof(x)
+#elif ZEND_GCC_VERSION
+# define ZEND_TYPEOF(x) __typeof__(x)
+#endif
+
 #if __cplusplus
 extern "C++" {
 # include <cstddef>
@@ -414,13 +422,12 @@ extern "C++" {
 
 # define ZEND_CONTAINER_OF(ptr, Type, member) zend_container_of<Type, decltype(Type::member)>(ptr, offsetof(Type, member))
 }
-#elif __STDC_VERSION__ >= 202311L || ZEND_GCC_VERSION
-/* typeof is C23 or a GCC extension */
+#elif defined(ZEND_TYPEOF)
 # define ZEND_CONTAINER_OF(ptr, Type, member) \
 	_Generic( \
 		(ptr), \
-		const typeof(((Type*)0)->member) *: ((const Type*)((char*)(ptr) - offsetof(Type, member))), \
-		typeof(((Type*)0)->member) *: ((Type*)((char*)(ptr) - offsetof(Type, member))) \
+		const ZEND_TYPEOF(((Type*)0)->member) *: ((const Type*)((char*)(ptr) - offsetof(Type, member))), \
+		ZEND_TYPEOF(((Type*)0)->member) *: ((Type*)((char*)(ptr) - offsetof(Type, member))) \
 	)
 #else
 /* Define a variant that does not keep const-ness for older compilers. Mismatches
@@ -555,8 +562,6 @@ extern "C++" {
 #define ZEND_STRS(str)		(str), (sizeof(str))
 #define ZEND_NORMALIZE_BOOL(n)			\
 	((n) ? (((n)<0) ? -1 : 1) : 0)
-#define ZEND_TRUTH(x)		((x) ? 1 : 0)
-#define ZEND_LOG_XOR(a, b)		(ZEND_TRUTH(a) ^ ZEND_TRUTH(b))
 
 /**
  * Do a three-way comparison of two integers and returns -1, 0 or 1
@@ -948,5 +953,8 @@ static zend_always_inline uint64_t ZEND_BYTES_SWAP64(uint64_t u)
  * ASLR. Currently only possible on Windows. */
 # define ZEND_OPCACHE_SHM_REATTACHMENT 1
 #endif
+
+/* Last, as its declarations use ZEND_ATTRIBUTE_DEPRECATED. */
+#include "zend_range_check.h"
 
 #endif /* ZEND_PORTABILITY_H */

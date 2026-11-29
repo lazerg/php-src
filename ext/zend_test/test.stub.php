@@ -250,6 +250,8 @@ namespace {
 
     function zend_trigger_bailout(): never {}
 
+    function zend_return_non_interned_string(string $str): string {}
+
     function zend_test_array_return(): array {}
 
     /** @genstubs-expose-comment-block
@@ -265,6 +267,8 @@ namespace {
 
     function zend_test_void_return(): void {}
 
+    function &zend_test_forward_reference(mixed &$value): mixed {}
+
     function zend_test_compile_string(string $source_string, string $filename, int $position): void {}
 
     /** @deprecated */
@@ -279,6 +283,8 @@ namespace {
     #[\Deprecated(message: "custom message")]
     #[\NoDiscard(message: "custom message 2")]
     function zend_test_deprecated_nodiscard(): int {}
+
+    function zend_test_child_init_count(): int {}
 
     /** @alias zend_test_void_return */
     function zend_test_aliased(): void {}
@@ -298,6 +304,12 @@ namespace {
     function zend_leak_bytes(int $bytes = 3): void {}
 
     function zend_delref(mixed $variable): void {}
+
+    function zend_test_erealloc_block_size(int $old_size, int $new_size): array {}
+
+    function zend_test_serialization_bailout(bool $unserialize, bool $locked): never {}
+
+    function zend_test_serialization_state(): array {}
 
 	function zend_bool(bool $param): bool {}
 	function zend_bool_or_null(bool|null $param): bool|null {}
@@ -363,6 +375,10 @@ namespace {
      * @return resource|null
      */
 	function zend_resource_or_null_slow_zpp($param) {}
+	
+    function zend_test_emalloc(int $size): void {}
+
+    function zend_test_callback(callable $callback): void {}
 
     function zend_string_or_object(object|string $param): object|string {}
 
@@ -399,6 +415,7 @@ namespace {
     function zend_call_method(object|string $obj_or_class, string $method, mixed $arg1 = UNKNOWN, mixed $arg2 = UNKNOWN): mixed {}
 
     function zend_object_init_with_constructor(string $class, mixed ...$args): mixed {}
+    function zend_object_init_with_constructor_array(string $class, array $args): mixed {}
 
     function zend_call_method_if_exists(object $obj, string $method, mixed ...$args): mixed {}
 
@@ -459,6 +476,13 @@ function zend_test_override_libxml_global_state(): void {}
 
     /** @compile-time-eval */
     function zend_test_gh19792(): void {}
+
+    /* @param resource $stream */
+    function zend_test_handle_post_data(mixed $stream, string $content_type, int $content_length): void {}
+
+    function zend_new_singleton_array(): array {}
+
+    function zend_test_set_local_var(string $name, mixed $value): bool {}
 }
 
 namespace ZendTestNS {

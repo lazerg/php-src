@@ -689,6 +689,10 @@ static void php_libxml_internal_error_handler_ex(php_libxml_error_level error_ty
 {
 	char *buf;
 	bool output = false;
+	
+	if (ZEND_HAS_OOM()) {
+		return;
+	}
 
 	size_t len = vspprintf(&buf, 0, msg, ap);
 	size_t len_iter = len;
@@ -1137,6 +1141,9 @@ PHP_FUNCTION(libxml_use_internal_errors)
 			zend_llist_destroy(LIBXML(error_list));
 			efree(LIBXML(error_list));
 			LIBXML(error_list) = NULL;
+			/* libxml_get_last_error() falls back to libxml's own last error
+			 * once the list is gone, so it must not outlive the cleared list. */
+			xmlResetLastError();
 		}
 	} else {
 		xmlSetStructuredErrorFunc(NULL, php_libxml_structured_error_handler);
@@ -1195,10 +1202,10 @@ PHP_FUNCTION(libxml_get_errors)
 	ZEND_PARSE_PARAMETERS_NONE();
 
 	if (LIBXML(error_list)) {
-		array_init(return_value);
+		array_init_size(return_value, zend_llist_count(LIBXML(error_list)));
 		xmlErrorPtr error = zend_llist_get_first(LIBXML(error_list));
 
-		while (error != NULL) {
+		while (error != NULL && !ZEND_HAS_OOM()) {
 			zval z_error;
 			php_libxml_create_error_object(&z_error, error);
 			add_next_index_zval(return_value, &z_error);
@@ -1328,6 +1335,7 @@ PHP_LIBXML_API unsigned int php_libxml_increment_node_ptr(php_libxml_node_object
 			ret_refcount = 1;
 			object->node->node = node;
 			object->node->refcount = 1;
+			object->node->read_only_depth = 0;
 			object->node->_private = private_data;
 			node->_private = object->node;
 		}
@@ -1380,6 +1388,7 @@ PHP_LIBXML_API unsigned int php_libxml_increment_doc_ref(php_libxml_node_object 
 		object->document->class_type = PHP_LIBXML_CLASS_UNSET;
 		object->document->handlers = &php_libxml_default_document_handlers;
 		object->document->quirks_mode = PHP_LIBXML_NO_QUIRKS;
+		object->document->read_only_depth = 0;
 	}
 
 	return ret_refcount;
@@ -1420,6 +1429,20 @@ PHP_LIBXML_API unsigned int php_libxml_decrement_doc_ref(php_libxml_node_object 
 	return ret_refcount;
 }
 
+PHP_LIBXML_API bool php_libxml_is_tree_read_only(const php_libxml_ref_obj *document, const xmlNode *node)
+{
+	while (node->parent != NULL) {
+		node = node->parent;
+	}
+
+	if (node->type == XML_DOCUMENT_NODE || node->type == XML_HTML_DOCUMENT_NODE) {
+		return document != NULL && document->read_only_depth > 0;
+	}
+
+	const php_libxml_node_ptr *ptr = node->_private;
+	return ptr != NULL && ptr->read_only_depth > 0;
+}
+
 PHP_LIBXML_API void php_libxml_node_free_resource(xmlNodePtr node)
 {
 	if (!node) {
@@ -1441,6 +1464,9 @@ PHP_LIBXML_API void php_libxml_node_free_resource(xmlNodePtr node)
 			break;
 		default:
 			if (node->parent == NULL || node->type == XML_NAMESPACE_DECL) {
+				if (node->type == XML_ATTRIBUTE_NODE && node->doc != NULL && ((xmlAttrPtr) node)->atype == XML_ATTRIBUTE_ID) {
+					xmlRemoveID(node->doc, (xmlAttrPtr) node);
+				}
 				php_libxml_node_free_list((xmlNodePtr) node->children);
 				if (node->type == XML_ELEMENT_NODE) {
 					php_libxml_node_free_list((xmlNodePtr) node->properties);

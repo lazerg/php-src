@@ -487,11 +487,17 @@ ZEND_API char*        ZEND_FASTCALL zend_str_toupper_dup_ex(const char *source, 
 ZEND_API zend_string* ZEND_FASTCALL zend_string_tolower_ex(zend_string *str, bool persistent);
 ZEND_API zend_string* ZEND_FASTCALL zend_string_toupper_ex(zend_string *str, bool persistent);
 
+ZEND_API zend_string* ZEND_FASTCALL zend_string_ftolower_ex(zend_string *str, bool persistent);
+
 static zend_always_inline zend_string* zend_string_tolower(zend_string *str) {
 	return zend_string_tolower_ex(str, false);
 }
 static zend_always_inline zend_string* zend_string_toupper(zend_string *str) {
 	return zend_string_toupper_ex(str, false);
+}
+
+static zend_always_inline zend_string* zend_string_ftolower(zend_string *str) {
+	return zend_string_ftolower_ex(str, false);
 }
 
 ZEND_API int ZEND_FASTCALL zend_binary_strcmp(const char *s1, size_t len1, const char *s2, size_t len2);
@@ -971,14 +977,20 @@ static zend_always_inline bool fast_is_not_identical_function(const zval *op1, c
 	return !zend_is_identical(op1, op2);
 }
 
+ZEND_API char *ZEND_FASTCALL zend_print_ulong_to_buf_slow(char *buf, zend_ulong num);
+
 /* buf points to the END of the buffer */
 static zend_always_inline char *zend_print_ulong_to_buf(char *buf, zend_ulong num) {
-	*buf = '\0';
-	do {
-		*--buf = (char) (num % 10) + '0';
-		num /= 10;
-	} while (num > 0);
-	return buf;
+	if (EXPECTED(num < 100)) {
+		uint32_t n = (uint32_t) num;
+		*buf = '\0';
+		*--buf = (char) (n % 10) + '0';
+		if (n >= 10) {
+			*--buf = (char) (n / 10) + '0';
+		}
+		return buf;
+	}
+	return zend_print_ulong_to_buf_slow(buf, num);
 }
 
 /* buf points to the END of the buffer */

@@ -27,7 +27,6 @@
 #include "../intl_convertcpp.h"
 #include "../common/common_date.h"
 
-extern "C" {
 #include "../php_intl.h"
 #define USE_TIMEZONE_POINTER 1
 #include "../timezone/timezone_class.h"
@@ -36,8 +35,9 @@ extern "C" {
 #include "../intl_convert.h"
 #include <zend_exceptions.h>
 #include <zend_interfaces.h>
+BEGIN_EXTERN_C()
 #include <ext/date/php_date.h>
-}
+END_EXTERN_C()
 #include "../common/common_enum.h"
 
 using icu::Locale;
@@ -50,7 +50,7 @@ using icu::Locale;
 	}
 
 #define ZEND_VALUE_ERROR_OUT_OF_BOUND_VALUE(argument, zpp_arg_position) \
-	if (UNEXPECTED(argument < INT32_MIN || argument > INT32_MAX)) { \
+	if (!ZEND_IN_RANGE_OF(argument, int32_t)) { \
 		zend_argument_value_error(hasThis() ? ((zpp_arg_position)-1) : zpp_arg_position, \
 			"must be between %d and %d", INT32_MIN, INT32_MAX); \
 		RETURN_THROWS(); \
@@ -96,7 +96,6 @@ PHP_INTL_FUNCTION_WITH_ERROR_RESET(intlcal_create_instance)
 	Calendar *cal = Calendar::createInstance(timeZone,
 		Locale::createFromName(locale_str), status);
 	if (UNEXPECTED(cal == NULL)) {
-		delete timeZone;
 		intl_error_set(NULL, status, "Error creating ICU Calendar object");
 		RETURN_NULL();
 	}
@@ -261,6 +260,12 @@ U_CFUNC PHP_FUNCTION(intlcal_set_time)
 	}
 
 	CALENDAR_METHOD_FETCH_OBJECT;
+
+	if (UNEXPECTED(!zend_finite(time_arg))) {
+		intl_errors_set(CALENDAR_ERROR_P(co), U_ILLEGAL_ARGUMENT_ERROR,
+			"Timestamp must be finite");
+		RETURN_FALSE;
+	}
 
 	co->ucal->setTime((UDate)time_arg, CALENDAR_ERROR_CODE(co));
 	INTL_METHOD_CHECK_STATUS(co, "Call to underlying method failed");
@@ -1073,7 +1078,6 @@ PHP_INTL_FUNCTION_WITH_ERROR_RESET(intlcal_from_date_time)
 	cal = Calendar::createInstance(timeZone,
 		Locale::createFromName(locale_str), status);
 	if (UNEXPECTED(cal == NULL)) {
-		delete timeZone;
 		intl_error_set(NULL, status,
 			"error creating ICU Calendar object");
 		goto error;

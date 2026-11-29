@@ -34,7 +34,7 @@
 #include "php_streams_int.h"
 
 /* {{{ resource and registration code */
-/* Global wrapper hash, copied to FG(stream_wrappers) on registration of volatile wrapper */
+/* Global wrapper hash, copied to PG(stream_wrappers) on registration of volatile wrapper */
 static HashTable url_stream_wrappers_hash;
 static int le_stream = -1; /* true global */
 static int le_pstream = -1; /* true global */
@@ -57,7 +57,7 @@ PHPAPI int php_file_le_stream_filter(void)
 
 PHPAPI HashTable *php_stream_get_url_stream_wrappers_hash(void)
 {
-	return (FG(stream_wrappers) ? FG(stream_wrappers) : &url_stream_wrappers_hash);
+	return (PG(stream_wrappers) ? PG(stream_wrappers) : &url_stream_wrappers_hash);
 }
 
 PHPAPI HashTable *php_stream_get_url_stream_wrappers_hash_global(void)
@@ -65,13 +65,13 @@ PHPAPI HashTable *php_stream_get_url_stream_wrappers_hash_global(void)
 	return &url_stream_wrappers_hash;
 }
 
-static int forget_persistent_resource_id_numbers(zval *el)
+static void forget_persistent_resource_id_numbers(zval *el)
 {
 	php_stream *stream;
 	zend_resource *rsrc = Z_RES_P(el);
 
 	if (rsrc->type != le_pstream) {
-		return 0;
+		return;
 	}
 
 	stream = (php_stream*)rsrc->ptr;
@@ -83,8 +83,6 @@ fprintf(stderr, "forget_persistent: %s:%p\n", stream->ops->label, stream);
 	/* Request resources have been destroyed; clear their stale pointers. */
 	stream->res = NULL;
 	stream->ctx = NULL;
-
-	return 0;
 }
 
 ZEND_MODULE_POST_ZEND_DEACTIVATE_D(streams)
@@ -107,7 +105,7 @@ PHPAPI php_stream *php_stream_encloses(php_stream *enclosing, php_stream *enclos
 	return orig;
 }
 
-PHPAPI int php_stream_from_persistent_id(const char *persistent_id, php_stream **stream)
+PHPAPI php_stream_persistent_status php_stream_from_persistent_id(const char *persistent_id, php_stream **stream)
 {
 	zend_resource *le;
 
@@ -186,7 +184,7 @@ fprintf(stderr, "stream_alloc: %s:%p persistent=%s\n", ops->label, ret, persiste
 	ret->open_lineno = __zend_orig_lineno ? __zend_orig_lineno : __zend_lineno;
 #endif
 
-	if (FG(auto_detect_line_endings)) {
+	if (PG(auto_detect_line_endings)) {
 		ret->flags |= PHP_STREAM_FLAG_DETECT_EOL;
 	}
 
@@ -252,8 +250,8 @@ static int php_stream_flush_ex(php_stream *stream, bool closing);
 PHPAPI int php_stream_free(php_stream *stream, int close_options) /* {{{ */
 {
 	int ret = 1;
-	int preserve_handle = close_options & PHP_STREAM_FREE_PRESERVE_HANDLE ? 1 : 0;
-	int release_cast = 1;
+	bool preserve_handle = (close_options & PHP_STREAM_FREE_PRESERVE_HANDLE) ? true : false;
+	bool release_cast = true;
 	php_stream_context *context;
 
 	/* During shutdown resources may be released before other resources still holding them.
@@ -272,7 +270,7 @@ PHPAPI int php_stream_free(php_stream *stream, int close_options) /* {{{ */
 
 	if ((stream->flags & PHP_STREAM_FLAG_NO_CLOSE) ||
 			((stream->flags & PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE) && (close_options & PHP_STREAM_FREE_RSRC_DTOR))) {
-		preserve_handle = 1;
+		preserve_handle = true;
 	}
 
 #if STREAM_DEBUG
@@ -324,7 +322,7 @@ PHPAPI int php_stream_free(php_stream *stream, int close_options) /* {{{ */
 			return 0;
 		}
 		/* otherwise, make sure that we don't close the FILE* from a cast */
-		release_cast = 0;
+		release_cast = false;
 	}
 
 #if STREAM_DEBUG
@@ -374,7 +372,7 @@ fprintf(stderr, "stream_free: %s:%p[%s] preserve_handle=%d release_cast=%d remov
 			php_io_poll_stream_notify_close(stream);
 		}
 
-		ret = stream->ops->close(stream, preserve_handle ? 0 : 1);
+		ret = stream->ops->close(stream, !preserve_handle);
 		if (!ret) {
 			ret = flush_result;
 		}
@@ -457,13 +455,17 @@ PHPAPI zend_result php_stream_fill_read_buffer(php_stream *stream, size_t size)
 	bool old_eof = stream->eof;
 
 	if (stream->readfilters.head) {
-		size_t to_read_now = MIN(size, stream->chunk_size);
+		size_t chunk_size = stream->chunk_size;
+		size_t to_read_now = MIN(size, chunk_size);
 		char *chunk_buf;
 		php_stream_bucket_brigade brig_in = { NULL, NULL }, brig_out = { NULL, NULL };
 		php_stream_bucket_brigade *brig_inp = &brig_in, *brig_outp = &brig_out, *brig_swap;
 
 		/* allocate a buffer for reading chunks */
-		chunk_buf = emalloc(stream->chunk_size);
+		chunk_buf = femalloc(chunk_size, /* fallible */ true);
+		if (UNEXPECTED(!chunk_buf)) {
+			return FAILURE;
+		}
 
 		while (!stream->eof && (stream->writepos - stream->readpos < (zend_off_t)to_read_now)) {
 			ssize_t justread = 0;
@@ -473,7 +475,7 @@ PHPAPI zend_result php_stream_fill_read_buffer(php_stream *stream, size_t size)
 			php_stream_filter *filter;
 
 			/* read a chunk into a bucket */
-			justread = stream->ops->read(stream, chunk_buf, stream->chunk_size);
+			justread = stream->ops->read(stream, chunk_buf, chunk_size);
 			if (justread < 0 && stream->writepos == stream->readpos) {
 				efree(chunk_buf);
 				retval = FAILURE;
@@ -490,6 +492,8 @@ PHPAPI zend_result php_stream_fill_read_buffer(php_stream *stream, size_t size)
 			}
 
 			/* wind the handle... */
+			uint32_t orig_no_remove = stream->flags & PHP_STREAM_FLAG_NO_READ_FILTER_REMOVE;
+			stream->flags |= PHP_STREAM_FLAG_NO_READ_FILTER_REMOVE;
 			for (filter = stream->readfilters.head; filter; filter = filter->next) {
 				status = filter->fops->filter(stream, filter, brig_inp, brig_outp, NULL, flags);
 
@@ -505,6 +509,8 @@ PHPAPI zend_result php_stream_fill_read_buffer(php_stream *stream, size_t size)
 				brig_outp = brig_swap;
 				memset(brig_outp, 0, sizeof(*brig_outp));
 			}
+			stream->flags &= ~PHP_STREAM_FLAG_NO_READ_FILTER_REMOVE;
+			stream->flags |= orig_no_remove;
 
 			switch (status) {
 				case PSFS_PASS_ON:
@@ -523,9 +529,20 @@ PHPAPI zend_result php_stream_fill_read_buffer(php_stream *stream, size_t size)
 						}
 						/* grow buffer to hold this bucket */
 						if (stream->readbuflen - stream->writepos < bucket->buflen) {
-							stream->readbuflen += bucket->buflen;
-							stream->readbuf = perealloc(stream->readbuf, stream->readbuflen,
-									stream->is_persistent);
+							/* A filter's output is unbounded relative to its input. */
+							size_t newlen = stream->readbuflen + bucket->buflen;
+							unsigned char *newbuf = fperealloc(stream->readbuf, newlen,
+									stream->is_persistent, /* fallible */ true);
+							if (UNEXPECTED(!newbuf)) {
+								while (brig_inp->head) {
+									bucket = brig_inp->head;
+									php_stream_bucket_unlink(bucket);
+									php_stream_bucket_delref(bucket);
+								}
+								break;
+							}
+							stream->readbuf = newbuf;
+							stream->readbuflen = newlen;
 						}
 						if (bucket->buflen) {
 							memcpy(stream->readbuf + stream->writepos, bucket->buf, bucket->buflen);
@@ -594,9 +611,14 @@ PHPAPI zend_result php_stream_fill_read_buffer(php_stream *stream, size_t size)
 			/* grow the buffer if required
 			 * TODO: this can fail for persistent streams */
 			if (stream->readbuflen - stream->writepos < stream->chunk_size) {
-				stream->readbuflen += stream->chunk_size;
-				stream->readbuf = perealloc(stream->readbuf, stream->readbuflen,
-						stream->is_persistent);
+				size_t newlen = stream->readbuflen + stream->chunk_size;
+				unsigned char *newbuf = fperealloc(stream->readbuf, newlen,
+						stream->is_persistent, /* fallible */ true);
+				if (UNEXPECTED(!newbuf)) {
+					return FAILURE;
+				}
+				stream->readbuf = newbuf;
+				stream->readbuflen = newlen;
 			}
 
 			justread = stream->ops->read(stream, (char*)stream->readbuf + stream->writepos,
@@ -709,7 +731,10 @@ PHPAPI ssize_t php_stream_read(php_stream *stream, char *buf, size_t size)
  * to the copy_to_mem() operation, but only performs a single direct read. */
 PHPAPI zend_string *php_stream_read_to_str(php_stream *stream, size_t len)
 {
-	zend_string *str = zend_string_alloc(len, 0);
+	zend_string *str = zend_string_falloc(len, 0, /* fallible */ true);
+	if (UNEXPECTED(!str)) {
+		return NULL;
+	}
 	ssize_t read = php_stream_read(stream, ZSTR_VAL(str), len);
 	if (read < 0) {
 		zend_string_efree(str);
@@ -842,11 +867,11 @@ PHPAPI char *php_stream_get_line(php_stream *stream, char *buf, size_t maxlen,
 	size_t avail = 0;
 	size_t current_buf_size = 0;
 	size_t total_copied = 0;
-	int grow_mode = 0;
+	bool grow_mode = false;
 	char *bufstart = buf;
 
 	if (buf == NULL) {
-		grow_mode = 1;
+		grow_mode = true;
 	} else if (maxlen == 0) {
 		return NULL;
 	}
@@ -871,19 +896,22 @@ PHPAPI char *php_stream_get_line(php_stream *stream, char *buf, size_t maxlen,
 			size_t cpysz = 0;
 			char *readptr;
 			const char *eol;
-			int done = 0;
+			bool done = false;
 
 			readptr = (char*)stream->readbuf + stream->readpos;
 			eol = php_stream_locate_eol(stream, NULL);
 
 			if (eol) {
 				cpysz = eol - readptr + 1;
-				done = 1;
+				done = true;
 			} else {
 				cpysz = avail;
 			}
 
 			if (grow_mode) {
+				if (ZEND_HAS_OOM()) {
+					break;
+				}
 				/* allow room for a NUL. If this realloc is really a realloc
 				 * (ie: second time around), we get an extra byte. In most
 				 * cases, with the default chunk size of 8K, we will only
@@ -897,7 +925,7 @@ PHPAPI char *php_stream_get_line(php_stream *stream, char *buf, size_t maxlen,
 			} else {
 				if (cpysz >= maxlen - 1) {
 					cpysz = maxlen - 1;
-					done = 1;
+					done = true;
 				}
 			}
 
@@ -1060,7 +1088,10 @@ PHPAPI zend_string *php_stream_get_record(php_stream *stream, size_t maxlen, con
 		}
 	}
 
-	ret_buf = zend_string_alloc(tent_ret_len, 0);
+	ret_buf = zend_string_falloc(tent_ret_len, 0, /* fallible */ true);
+	if (UNEXPECTED(!ret_buf)) {
+		return NULL;
+	}
 	/* php_stream_read will not call ops->read here because the necessary
 	 * data is guaranteed to be buffered */
 	ZSTR_LEN(ret_buf) = php_stream_read(stream, ZSTR_VAL(ret_buf), tent_ret_len);
@@ -1143,6 +1174,8 @@ static ssize_t php_stream_write_filtered(php_stream *stream, const char *buf, si
 		php_stream_bucket_append(&brig_in, bucket);
 	}
 
+	uint32_t orig_no_remove = stream->flags & PHP_STREAM_FLAG_NO_WRITE_FILTER_REMOVE;
+	stream->flags |= PHP_STREAM_FLAG_NO_WRITE_FILTER_REMOVE;
 	for (php_stream_filter *filter = stream->writefilters.head; filter; filter = filter->next) {
 		/* for our return value, we are interested in the number of bytes consumed from
 		 * the first filter in the chain */
@@ -1160,6 +1193,8 @@ static ssize_t php_stream_write_filtered(php_stream *stream, const char *buf, si
 		brig_outp = brig_swap;
 		memset(brig_outp, 0, sizeof(*brig_outp));
 	}
+	stream->flags &= ~PHP_STREAM_FLAG_NO_WRITE_FILTER_REMOVE;
+	stream->flags |= orig_no_remove;
 
 	switch (status) {
 		case PSFS_PASS_ON:
@@ -1295,6 +1330,10 @@ static bool php_stream_are_filters_seekable(php_stream_filter *filter, bool is_s
 static zend_result php_stream_filters_seek(php_stream *stream, php_stream_filter *filter,
 		bool is_start_seeking, zend_off_t offset, int whence, int chain_type)
 {
+	uint32_t no_remove_flag = chain_type == PHP_STREAM_FILTER_READ ?
+			PHP_STREAM_FLAG_NO_READ_FILTER_REMOVE : PHP_STREAM_FLAG_NO_WRITE_FILTER_REMOVE;
+	uint32_t orig_no_remove = stream->flags & no_remove_flag;
+	stream->flags |= no_remove_flag;
 	while (filter) {
 		php_stream_filter_seekable_t seekable = (chain_type == PHP_STREAM_FILTER_READ) ?
 				filter->read_seekable : filter->write_seekable;
@@ -1302,10 +1341,14 @@ static zend_result php_stream_filters_seek(php_stream *stream, php_stream_filter
 				seekable == PSFS_SEEKABLE_CHECK) &&
 				filter->fops->seek(stream, filter, offset, whence) == FAILURE) {
 			php_error_docref(NULL, E_WARNING, "Stream filter seeking for %s failed", filter->fops->label);
+			stream->flags &= ~no_remove_flag;
+			stream->flags |= orig_no_remove;
 			return FAILURE;
 		}
 		filter = filter->next;
 	}
+	stream->flags &= ~no_remove_flag;
+	stream->flags |= orig_no_remove;
 	return SUCCESS;
 }
 
@@ -1500,6 +1543,9 @@ PHPAPI ssize_t _php_stream_passthru(php_stream * stream STREAMS_DC)
 
 		if (p) {
 			do {
+				if (ZEND_HAS_OOM()) {
+					break;
+				}
 				/* output functions return int, so pass in int max */
 				if (0 < (b = PHPWRITE(p + bcount, MIN(mapped - bcount, INT_MAX)))) {
 					bcount += b;
@@ -1513,6 +1559,9 @@ PHPAPI ssize_t _php_stream_passthru(php_stream * stream STREAMS_DC)
 	}
 
 	while ((b = php_stream_read(stream, buf, sizeof(buf))) > 0) {
+		if (ZEND_HAS_OOM()) {
+			break;
+		}
 		PHPWRITE(buf, b);
 		bcount += b;
 	}
@@ -1542,7 +1591,10 @@ PHPAPI zend_string *_php_stream_copy_to_mem(php_stream *src, size_t maxlen, bool
 	}
 
 	if (maxlen > 0 && maxlen < 4 * CHUNK_SIZE) {
-		result = zend_string_alloc(maxlen, persistent);
+		result = zend_string_falloc(maxlen, persistent, /* fallible */ true);
+		if (UNEXPECTED(!result)) {
+			return NULL;
+		}
 		ptr = ZSTR_VAL(result);
 		while ((len < maxlen) && !php_stream_eof(src)) {
 			ret = php_stream_read(src, ptr, maxlen - len);
@@ -1583,7 +1635,10 @@ PHPAPI zend_string *_php_stream_copy_to_mem(php_stream *src, size_t maxlen, bool
 		buflen = CHUNK_SIZE;
 	}
 
-	result = zend_string_alloc(buflen, persistent);
+	result = zend_string_falloc(buflen, persistent, /* fallible */ true);
+	if (UNEXPECTED(!result)) {
+		return NULL;
+	}
 	ptr = ZSTR_VAL(result);
 
 	const int min_room = CHUNK_SIZE / 4;
@@ -1599,7 +1654,12 @@ PHPAPI zend_string *_php_stream_copy_to_mem(php_stream *src, size_t maxlen, bool
 			} else {
 				buflen += CHUNK_SIZE;
 			}
-			result = zend_string_extend(result, buflen, persistent);
+			zend_string *grown = zend_string_fextend(result, buflen, persistent, /* fallible */ true);
+			if (UNEXPECTED(!grown)) {
+				zend_string_free(result);
+				return NULL;
+			}
+			result = grown;
 			ptr = ZSTR_VAL(result) + len;
 		} else {
 			ptr += ret;
@@ -1745,23 +1805,23 @@ static void stream_resource_persistent_dtor(zend_resource *rsrc)
 
 void php_shutdown_stream_hashes(void)
 {
-	FG(user_stream_current_filename) = NULL;
-	if (FG(stream_wrappers)) {
-		zend_hash_destroy(FG(stream_wrappers));
-		efree(FG(stream_wrappers));
-		FG(stream_wrappers) = NULL;
+	PG(user_stream_current_filename) = NULL;
+	if (PG(stream_wrappers)) {
+		zend_hash_destroy(PG(stream_wrappers));
+		efree(PG(stream_wrappers));
+		PG(stream_wrappers) = NULL;
 	}
 
-	if (FG(stream_filters)) {
-		zend_hash_destroy(FG(stream_filters));
-		efree(FG(stream_filters));
-		FG(stream_filters) = NULL;
+	if (PG(stream_filters)) {
+		zend_hash_destroy(PG(stream_filters));
+		efree(PG(stream_filters));
+		PG(stream_filters) = NULL;
 	}
 
-	if (FG(wrapper_logged_errors)) {
-		zend_hash_destroy(FG(wrapper_logged_errors));
-		efree(FG(wrapper_logged_errors));
-		FG(wrapper_logged_errors) = NULL;
+	if (PG(wrapper_logged_errors)) {
+		zend_hash_destroy(PG(wrapper_logged_errors));
+		efree(PG(wrapper_logged_errors));
+		PG(wrapper_logged_errors) = NULL;
 	}
 
 	php_stream_error_state_cleanup();
@@ -1835,9 +1895,9 @@ PHPAPI zend_result php_unregister_url_stream_wrapper(const char *protocol)
 
 static void clone_wrapper_hash(void)
 {
-	ALLOC_HASHTABLE(FG(stream_wrappers));
-	zend_hash_init(FG(stream_wrappers), zend_hash_num_elements(&url_stream_wrappers_hash), NULL, NULL, 0);
-	zend_hash_copy(FG(stream_wrappers), &url_stream_wrappers_hash, NULL);
+	ALLOC_HASHTABLE(PG(stream_wrappers));
+	zend_hash_init(PG(stream_wrappers), zend_hash_num_elements(&url_stream_wrappers_hash), NULL, NULL, 0);
+	zend_hash_copy(PG(stream_wrappers), &url_stream_wrappers_hash, NULL);
 }
 
 /* API for registering VOLATILE wrappers */
@@ -1847,27 +1907,27 @@ PHPAPI zend_result php_register_url_stream_wrapper_volatile(zend_string *protoco
 		return FAILURE;
 	}
 
-	if (!FG(stream_wrappers)) {
+	if (!PG(stream_wrappers)) {
 		clone_wrapper_hash();
 	}
 
-	return zend_hash_add_ptr(FG(stream_wrappers), protocol, wrapper) ? SUCCESS : FAILURE;
+	return zend_hash_add_ptr(PG(stream_wrappers), protocol, wrapper) ? SUCCESS : FAILURE;
 }
 
 PHPAPI zend_result php_unregister_url_stream_wrapper_volatile(zend_string *protocol)
 {
-	if (!FG(stream_wrappers)) {
+	if (!PG(stream_wrappers)) {
 		clone_wrapper_hash();
 	}
 
-	return zend_hash_del(FG(stream_wrappers), protocol);
+	return zend_hash_del(PG(stream_wrappers), protocol);
 }
 /* }}} */
 
 /* {{{ php_stream_locate_url_wrapper */
 PHPAPI php_stream_wrapper *php_stream_locate_url_wrapper(const char *path, const char **path_for_open, int options)
 {
-	const HashTable *wrapper_hash = (FG(stream_wrappers) ? FG(stream_wrappers) : &url_stream_wrappers_hash);
+	const HashTable *wrapper_hash = (PG(stream_wrappers) ? PG(stream_wrappers) : &url_stream_wrappers_hash);
 	php_stream_wrapper *wrapper = NULL;
 	const char *p, *protocol = NULL;
 	size_t n = 0;
@@ -1953,7 +2013,7 @@ PHPAPI php_stream_wrapper *php_stream_locate_url_wrapper(const char *path, const
 			return NULL;
 		}
 
-		if (FG(stream_wrappers)) {
+		if (PG(stream_wrappers)) {
 		/* The file:// wrapper may have been disabled/overridden */
 
 			if (wrapper) {

@@ -35,7 +35,7 @@
 #define PHP_STMT_GET_OBJ \
 	pdo_stmt_t *stmt = Z_PDO_STMT_P(ZEND_THIS); \
 	if (!stmt->dbh) { \
-		zend_throw_error(NULL, "%s object is uninitialized", ZSTR_VAL(Z_OBJ(EX(This))->ce->name)); \
+		zend_throw_error(NULL, "%pS object is uninitialized", Z_OBJ(EX(This))->ce->name); \
 		RETURN_THROWS(); \
 	} \
 
@@ -74,7 +74,7 @@ static inline bool rewrite_name_to_position(pdo_stmt_t *stmt, struct pdo_bound_p
 			if (param->paramno >= 0) {
 				/* TODO Error? */
 				pdo_raise_impl_error(stmt->dbh, stmt, "IM001", "PDO refuses to handle repeating the same :named parameter for multiple positions with this driver, as it might be unsafe to do so.  Consider using a separate name for each parameter instead");
-				return -1;
+				return false;
 			}
 			param->paramno = position;
 			return true;
@@ -260,19 +260,6 @@ static bool really_register_bound_param(struct pdo_bound_param_data *param, pdo_
 	zval *parameter;
 	struct pdo_bound_param_data *pparam = NULL;
 
-	hash = is_param ? stmt->bound_params : stmt->bound_columns;
-
-	if (!hash) {
-		ALLOC_HASHTABLE(hash);
-		zend_hash_init(hash, 13, NULL, param_dtor, 0);
-
-		if (is_param) {
-			stmt->bound_params = hash;
-		} else {
-			stmt->bound_columns = hash;
-		}
-	}
-
 	if (!Z_ISREF(param->parameter)) {
 		parameter = &param->parameter;
 	} else {
@@ -306,7 +293,7 @@ static bool really_register_bound_param(struct pdo_bound_param_data *param, pdo_
 		/* if you prepare and then execute passing an array of params keyed by names,
 		 * then this will trigger, and we don't want that */
 		if (param->paramno == -1) {
-			zend_argument_value_error(1, "must refer to a column present in the result set, \"%s\" given", ZSTR_VAL(param->name));
+			zend_argument_value_error(1, "must refer to a column present in the result set, \"%pS\" given", param->name);
 			return false;
 		}
 	}
@@ -348,6 +335,17 @@ static bool really_register_bound_param(struct pdo_bound_param_data *param, pdo_
 	/* delete any other parameter registered with this number.
 	 * If the parameter is named, it will be removed and correctly
 	 * disposed of by the hash_update call that follows */
+	hash = is_param ? stmt->bound_params : stmt->bound_columns;
+	if (!hash) {
+		ALLOC_HASHTABLE(hash);
+		zend_hash_init(hash, 13, NULL, param_dtor, 0);
+		if (is_param) {
+			stmt->bound_params = hash;
+		} else {
+			stmt->bound_columns = hash;
+		}
+	}
+
 	if (param->paramno >= 0) {
 		zend_hash_index_del(hash, param->paramno);
 	}
@@ -362,7 +360,6 @@ static bool really_register_bound_param(struct pdo_bound_param_data *param, pdo_
 	/* tell the driver we just created a parameter */
 	if (stmt->methods->param_hook) {
 		if (!stmt->methods->param_hook(stmt, pparam, PDO_PARAM_EVT_ALLOC)) {
-			PDO_HANDLE_STMT_ERR();
 			/* undo storage allocation; the hash will free the parameter
 			 * name if required */
 			if (pparam->name) {
@@ -373,35 +370,13 @@ static bool really_register_bound_param(struct pdo_bound_param_data *param, pdo_
 			ZVAL_UNDEF(&param->driver_params);
 			/* param->parameter is freed by hash dtor */
 			ZVAL_UNDEF(&param->parameter);
+			PDO_HANDLE_STMT_ERR();
 			return false;
 		}
 	}
 	return true;
 }
 /* }}} */
-
-static bool pdo_stmt_do_next_rowset(pdo_stmt_t *stmt);
-
-static void pdo_stmt_invalidate_result(pdo_stmt_t *stmt)
-{
-	if (stmt->methods->cursor_closer) {
-		stmt->methods->cursor_closer(stmt);
-	} else {
-		do {
-			while (stmt->methods->fetcher(stmt, PDO_FETCH_ORI_NEXT, 0))
-				;
-			if (!stmt->methods->next_rowset) {
-				break;
-			}
-
-			if (!pdo_stmt_do_next_rowset(stmt)) {
-				break;
-			}
-		} while (1);
-	}
-
-	stmt->executed = 0;
-}
 
 /* {{{ Execute a prepared statement, optionally binding parameters */
 PHP_METHOD(PDOStatement, execute)
@@ -419,9 +394,10 @@ PHP_METHOD(PDOStatement, execute)
 		RETURN_THROWS();
 	}
 
-	if (stmt->executed) {
-		pdo_stmt_invalidate_result(stmt);
+	if (stmt->executed && stmt->methods->cursor_closer) {
+		stmt->methods->cursor_closer(stmt);
 	}
+	stmt->execute_incomplete = 1;
 	PDO_STMT_CLEAR_ERR();
 
 	if (input_params) {
@@ -456,6 +432,11 @@ PHP_METHOD(PDOStatement, execute)
 				if (!Z_ISUNDEF(param.parameter)) {
 					zval_ptr_dtor(&param.parameter);
 				}
+				if (stmt->bound_params) {
+					zend_hash_destroy(stmt->bound_params);
+					FREE_HASHTABLE(stmt->bound_params);
+					stmt->bound_params = NULL;
+				}
 				RETURN_FALSE;
 			}
 		} ZEND_HASH_FOREACH_END();
@@ -488,6 +469,7 @@ PHP_METHOD(PDOStatement, execute)
 		RETURN_FALSE;
 	}
 	if (stmt->methods->executer(stmt)) {
+		stmt->execute_incomplete = 0;
 		if (!stmt->executed) {
 			/* this is the first execute */
 
@@ -558,7 +540,7 @@ static inline void fetch_value(pdo_stmt_t *stmt, zval *dest, int colno, enum pdo
 				} else if (Z_TYPE_P(dest) == IS_RESOURCE) {
 					/* Convert LOB stream to string */
 					php_stream *stream;
-					php_stream_from_zval_no_verify(stream, dest);
+					php_stream_from_res_no_verify(stream, Z_RES_P(dest));
 					zend_string *str = php_stream_copy_to_mem(stream, PHP_STREAM_COPY_ALL, 0);
 					zval_ptr_dtor_nogc(dest);
 					if (str == NULL) {
@@ -594,7 +576,7 @@ static inline void fetch_value(pdo_stmt_t *stmt, zval *dest, int colno, enum pdo
 
 static bool do_fetch_common(pdo_stmt_t *stmt, enum pdo_fetch_orientation ori, zend_long offset) /* {{{ */
 {
-	if (!stmt->executed) {
+	if (!stmt->executed || stmt->execute_incomplete) {
 		return false;
 	}
 
@@ -756,7 +738,8 @@ static bool do_fetch(pdo_stmt_t *stmt, zval *return_value, enum pdo_fetch_type h
 		case PDO_FETCH_NUM:
 		case PDO_FETCH_NAMED:
 			if (!group_key) {
-				array_init_size(return_value, stmt->column_count);
+				/* PDO::FETCH_BOTH stores every value under its name and its index */
+				array_init_size(return_value, how == PDO_FETCH_BOTH ? 2 * stmt->column_count : stmt->column_count);
 			} else {
 				array_init(return_value);
 			}
@@ -764,7 +747,9 @@ static bool do_fetch(pdo_stmt_t *stmt, zval *return_value, enum pdo_fetch_type h
 
 		case PDO_FETCH_OBJ:
 			ce = zend_standard_class_def;
-			object_init(return_value);
+			/* Collect the row into the properties table, the object is created after the loop.
+			 * With a group key the first column is the key, not a property. */
+			array_init_size(return_value, stmt->column_count - (group_key != NULL));
 			break;
 
 		case PDO_FETCH_CLASS:
@@ -842,7 +827,7 @@ static bool do_fetch(pdo_stmt_t *stmt, zval *return_value, enum pdo_fetch_type h
 			}
 			/* There will be at most stmt->column_count parameters.
 			 * However, if we fetch a group key we will have over allocated. */
-			fetch_function_params = safe_emalloc(sizeof(zval), stmt->column_count, 0);
+			fetch_function_params = safe_emalloc(stmt->column_count, sizeof(zval), 0);
 			break;
 		default: ZEND_UNREACHABLE();
 	}
@@ -929,8 +914,11 @@ static bool do_fetch(pdo_stmt_t *stmt, zval *return_value, enum pdo_fetch_type h
 				zend_hash_next_index_insert_new(Z_ARRVAL_P(return_value), &val);
 				break;
 
-			case PDO_FETCH_CLASS:
 			case PDO_FETCH_OBJ:
+				zend_hash_update(Z_ARRVAL_P(return_value), column_name, &val);
+				break;
+
+			case PDO_FETCH_CLASS:
 			case PDO_FETCH_INTO:
 				zend_update_property_ex(ce, Z_OBJ_P(return_value), column_name, &val);
 				zval_ptr_dtor(&val);
@@ -941,6 +929,10 @@ static bool do_fetch(pdo_stmt_t *stmt, zval *return_value, enum pdo_fetch_type h
 				break;
 			default: ZEND_UNREACHABLE();
 		}
+	}
+
+	if (how == PDO_FETCH_OBJ) {
+		object_and_properties_init(return_value, zend_standard_class_def, Z_ARRVAL_P(return_value));
 	}
 
 	/* Run constructor for objects if not already run and not unserialized */
@@ -1158,12 +1150,8 @@ static bool pdo_get_fcc_from_zval(zend_fcall_info_cache *fcc, zval *callable) {
 
 	char *is_callable_error = NULL;
 	if (!zend_is_callable(callable, fcc, &is_callable_error)) {
-		if (is_callable_error) {
-			zend_type_error("%s", is_callable_error);
-			efree(is_callable_error);
-		} else {
-			zend_type_error("User-supplied function must be a valid callback");
-		}
+		zend_type_error("%s", is_callable_error);
+		efree(is_callable_error);
 		return false;
 	}
 	return true;
@@ -1229,8 +1217,8 @@ PHP_METHOD(PDOStatement, fetchAll)
 		case PDO_FETCH_FUNC: /* Cannot be a default fetch mode */
 			if (ZEND_NUM_ARGS() != 2) {
 				zend_string *func = get_active_function_or_method_name();
-				zend_argument_count_error("%s() expects exactly 2 argument for PDO::FETCH_FUNC, %d given",
-					ZSTR_VAL(func), ZEND_NUM_ARGS());
+				zend_argument_count_error("%pS() expects exactly 2 argument for PDO::FETCH_FUNC, %d given",
+					func, ZEND_NUM_ARGS());
 				zend_string_release(func);
 				RETURN_THROWS();
 			}
@@ -1242,8 +1230,8 @@ PHP_METHOD(PDOStatement, fetchAll)
 		case PDO_FETCH_COLUMN:
 			if (ZEND_NUM_ARGS() > 2) {
 				zend_string *func = get_active_function_or_method_name();
-				zend_argument_count_error("%s() expects at most 2 argument for the fetch mode provided, %d given",
-					ZSTR_VAL(func), ZEND_NUM_ARGS());
+				zend_argument_count_error("%pS() expects at most 2 argument for the fetch mode provided, %d given",
+					func, ZEND_NUM_ARGS());
 				zend_string_release(func);
 				RETURN_THROWS();
 			}
@@ -1268,8 +1256,8 @@ PHP_METHOD(PDOStatement, fetchAll)
 			/* No support for PDO_FETCH_INTO which takes 2 args??? */
 			if (ZEND_NUM_ARGS() > 1) {
 				zend_string *func = get_active_function_or_method_name();
-				zend_argument_count_error("%s() expects exactly 1 argument for the fetch mode provided, %d given",
-				ZSTR_VAL(func), ZEND_NUM_ARGS());
+				zend_argument_count_error("%pS() expects exactly 1 argument for the fetch mode provided, %d given",
+				func, ZEND_NUM_ARGS());
 				zend_string_release(func);
 				RETURN_THROWS();
 			}
@@ -1686,8 +1674,8 @@ bool pdo_stmt_setup_fetch_mode(pdo_stmt_t *stmt, zend_long mode, uint32_t mode_a
 		case PDO_FETCH_KEY_PAIR:
 			if (variadic_num_args != 0) {
 				zend_string *func = get_active_function_or_method_name();
-				zend_argument_count_error("%s() expects exactly %d arguments for the fetch mode provided, %d given",
-					ZSTR_VAL(func), mode_arg_num, total_num_args);
+				zend_argument_count_error("%pS() expects exactly %d arguments for the fetch mode provided, %d given",
+					func, mode_arg_num, total_num_args);
 				zend_string_release(func);
 				return false;
 			}
@@ -1696,8 +1684,8 @@ bool pdo_stmt_setup_fetch_mode(pdo_stmt_t *stmt, zend_long mode, uint32_t mode_a
 		case PDO_FETCH_COLUMN:
 			if (variadic_num_args != 1) {
 				zend_string *func = get_active_function_or_method_name();
-				zend_argument_count_error("%s() expects exactly %d arguments for the fetch mode provided, %d given",
-					ZSTR_VAL(func), arg1_arg_num, total_num_args);
+				zend_argument_count_error("%pS() expects exactly %d arguments for the fetch mode provided, %d given",
+					func, arg1_arg_num, total_num_args);
 				zend_string_release(func);
 				return false;
 			}
@@ -1717,8 +1705,8 @@ bool pdo_stmt_setup_fetch_mode(pdo_stmt_t *stmt, zend_long mode, uint32_t mode_a
 			if ((flags & PDO_FETCH_CLASSTYPE) == PDO_FETCH_CLASSTYPE) {
 				if (variadic_num_args != 0) {
 					zend_string *func = get_active_function_or_method_name();
-					zend_argument_count_error("%s() expects exactly %d arguments for the fetch mode provided, %d given",
-						ZSTR_VAL(func), mode_arg_num, total_num_args);
+					zend_argument_count_error("%pS() expects exactly %d arguments for the fetch mode provided, %d given",
+						func, mode_arg_num, total_num_args);
 					zend_string_release(func);
 					return false;
 				}
@@ -1726,16 +1714,16 @@ bool pdo_stmt_setup_fetch_mode(pdo_stmt_t *stmt, zend_long mode, uint32_t mode_a
 				zend_class_entry *cep;
 				if (variadic_num_args == 0) {
 					zend_string *func = get_active_function_or_method_name();
-					zend_argument_count_error("%s() expects at least %d arguments for the fetch mode provided, %d given",
-						ZSTR_VAL(func), arg1_arg_num, total_num_args);
+					zend_argument_count_error("%pS() expects at least %d arguments for the fetch mode provided, %d given",
+						func, arg1_arg_num, total_num_args);
 					zend_string_release(func);
 					return false;
 				}
 				/* constructor_arguments can be null/not passed */
 				if (variadic_num_args > 2) {
 					zend_string *func = get_active_function_or_method_name();
-					zend_argument_count_error("%s() expects at most %d arguments for the fetch mode provided, %d given",
-						ZSTR_VAL(func), constructor_arg_num, total_num_args);
+					zend_argument_count_error("%pS() expects at most %d arguments for the fetch mode provided, %d given",
+						func, constructor_arg_num, total_num_args);
 					zend_string_release(func);
 					return false;
 				}
@@ -1757,7 +1745,7 @@ bool pdo_stmt_setup_fetch_mode(pdo_stmt_t *stmt, zend_long mode, uint32_t mode_a
 					}
 					if (Z_TYPE(args[1]) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL(args[1]))) {
 						if (cep->constructor == NULL) {
-							zend_argument_value_error(3, "must be empty when class provided in argument #2 ($class) does not have a constructor");
+							zend_argument_value_error(constructor_arg_num, "must be empty when class provided in argument #%d ($class) does not have a constructor", arg1_arg_num);
 							return false;
 						}
 						fetch_ctor_args = Z_ARRVAL(args[1]);
@@ -1770,8 +1758,8 @@ bool pdo_stmt_setup_fetch_mode(pdo_stmt_t *stmt, zend_long mode, uint32_t mode_a
 		case PDO_FETCH_INTO:
 			if (total_num_args != arg1_arg_num) {
 				zend_string *func = get_active_function_or_method_name();
-				zend_argument_count_error("%s() expects exactly %d arguments for the fetch mode provided, %d given",
-					ZSTR_VAL(func), arg1_arg_num, total_num_args);
+				zend_argument_count_error("%pS() expects exactly %d arguments for the fetch mode provided, %d given",
+					func, arg1_arg_num, total_num_args);
 				zend_string_release(func);
 				return false;
 			}
@@ -2249,7 +2237,7 @@ zend_object_iterator *pdo_stmt_iter_get(zend_class_entry *ce, zval *object, int 
 
 	pdo_stmt_t *stmt = Z_PDO_STMT_P(object);
 	if (!stmt->dbh) {
-		zend_throw_error(NULL, "%s object is uninitialized", ZSTR_VAL(ce->name));
+		zend_throw_error(NULL, "%pS object is uninitialized", ce->name);
 		return NULL;
 	}
 
@@ -2315,7 +2303,7 @@ static zval *row_prop_read(zend_object *object, zend_string *name, int type, voi
 		//	if (is_numeric) {
 		//		zend_value_error("Invalid column index");
 		//	} else {
-		//		zend_throw_error(NULL, "No column named \"%s\" exists", ZSTR_VAL(name));
+		//		zend_throw_error(NULL, "No column named \"%pS\" exists", name);
 		//	}
 		//}
 		//return &EG(uninitialized_zval);

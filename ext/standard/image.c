@@ -174,7 +174,7 @@ static struct php_gfxinfo *php_handle_swc(php_stream * stream)
 		return NULL;
 	}
 
-	b = ecalloc(1, len + 1);
+	b = ecalloc(len + 1, sizeof(unsigned char));
 
 	if (uncompress(b, &len, a, sizeof(a)) != Z_OK) {
 		/* failed to decompress the file, will try reading the rest of the file */
@@ -205,7 +205,14 @@ static struct php_gfxinfo *php_handle_swc(php_stream * stream)
 				break;
 			}
 			szlength = (unsigned long) (ZSTR_LEN(bufz) * factor);
-			buf = erealloc(buf, szlength);
+			unsigned char *new_buf = safe_ferealloc(buf, 1, szlength, 0, /* fallible */ true);
+			if (UNEXPECTED(!new_buf)) {
+				efree(b);
+				zend_string_release_ex(bufz, 0);
+				efree(buf);
+				return NULL;
+			}
+			buf = new_buf;
 			status = uncompress(buf, &szlength, (unsigned char *) ZSTR_VAL(bufz), (unsigned long) ZSTR_LEN(bufz));
 		} while ((status==Z_BUF_ERROR)&&(factor<maxfactor));
 
@@ -994,7 +1001,9 @@ static int php_get_xbm(php_stream *stream, struct php_gfxinfo **result)
 	char *fline;
 	char *iname;
 	char *type;
-	int value;
+	char *end;
+	int offset;
+	long value;
 	unsigned int width = 0, height = 0;
 
 	if (result) {
@@ -1004,26 +1013,36 @@ static int php_get_xbm(php_stream *stream, struct php_gfxinfo **result)
 		return 0;
 	}
 	while ((fline=php_stream_gets(stream, NULL, 0)) != NULL) {
+		/* The line is bounded by the stream, and iname duplicates it. */
+		if (ZEND_HAS_OOM()) {
+			efree(fline);
+			fline = NULL;
+			break;
+		}
 		iname = estrdup(fline); /* simple way to get necessary buffer of required size */
-		if (sscanf(fline, "#define %s %d", iname, &value) == 2) {
-			if (!(type = strrchr(iname, '_'))) {
-				type = iname;
-			} else {
-				type++;
-			}
-
-			if (!strcmp("width", type)) {
-				width = (unsigned int) value;
-				if (height) {
-					efree(iname);
-					break;
+		if (sscanf(fline, "#define %s %n", iname, &offset) == 1) {
+			errno = 0;
+			value = strtol(fline + offset, &end, 10);
+			if (end != fline + offset && errno == 0 && value > 0 && value <= INT_MAX) {
+				if (!(type = strrchr(iname, '_'))) {
+					type = iname;
+				} else {
+					type++;
 				}
-			}
-			if (!strcmp("height", type)) {
-				height = (unsigned int) value;
-				if (width) {
-					efree(iname);
-					break;
+
+				if (!strcmp("width", type)) {
+					width = (unsigned int) value;
+					if (height) {
+						efree(iname);
+						break;
+					}
+				}
+				if (!strcmp("height", type)) {
+					height = (unsigned int) value;
+					if (width) {
+						efree(iname);
+						break;
+					}
 				}
 			}
 		}

@@ -14,37 +14,104 @@ PHP 8.7 INTERNALS UPGRADE NOTES
 1. Internal API changes
 ========================
 
-- Removed zend_execute_scripts(). Manually call zend_execute_script() in a loop
-  instead.
-- Removed ZEND_STATIC_ASSERT(). Use C11 static_assert() directly instead.
-- Removed zend_atomic.h and the zend_atomic_* types and functions.
-  Use the standard C11 atomic_* types and functions instead.
-- The sapi_terminate_process() function was removed.
-- The sapi_force_http_10() function was removed.
-- The sapi_get_fd() function was removed.
-- The sapi_get_target_uid() and sapi_get_target_gid() functions were removed.
-- Removed HAVE_NORETURN and HAVE_NORETURN_ALIAS. ZEND_NORETURN is guaranteed to
-  work.
-- Redefined ZEND_NORETURN to make use of the [[noreturn]] attribute for C++
-  and C23, which means that ZEND_NORETURN needs to come first in the modifier
-  list. Consider using noreturn (C11) / [[noreturn]] (C23) directly if
-  header interoperability is not required.
-- The signature of zend_is_callable() has been changed to
-  zend_is_callable(const zval *callable, zend_fcall_info_cache *fcc, char **error)
-  from zend_is_callable(const zval *callable, uint32_t check_flags, zend_string **callable_name).
-  This new signature covers the most common parameters used with zend_is_callable_ex().
-- Removed zend_hrtime_posix_clock_id. zend_hrtime() always uses CLOCK_MONOTONIC
-  on POSIX platforms.
-- Function pointer signature for interface_gets_implemented has been made void.
-  Implementations are expected to use zend_error_noreturn upon failure.
-- Added a new zend_object_copy() function which increases the refcount of
-  a zend_object* and returns it. Allowing more descriptive code rather than
-  doing an assignment followed by GC_ADDREF().
-- Added zend_call_method_if_exists_ex() which accepts named parameters and
-  retrieving the callability failure error message.
-- The INIT_CLASS_ENTRY_INIT_METHODS() macro, which was previously used as
-  part of handling disabled classes, was removed following the removal of
-  the `disable_classes` INI setting in PHP 8.5.
+- Breaking changes:
+  . Added zend_module_entry.child_init_func, an optional void callback invoked
+    by php_child_init() in the child process after core child initialization.
+    It runs in module dependency order for started modules and may run before a
+    request starts or during an active request. Initialize it with a designated
+    initializer such as `.child_init_func = callback` after
+    STANDARD_MODULE_PROPERTIES_EX.
+  . Function pointer signature for interface_gets_implemented has been made
+    void. Implementations are expected to use zend_error_noreturn upon failure.
+  . Redefined ZEND_NORETURN to make use of the [[noreturn]] attribute for C++
+    and C23, which means that ZEND_NORETURN needs to come first in the modifier
+    list. Consider using noreturn (C11) / [[noreturn]] (C23) directly if
+    header interoperability is not required.
+  . Using zend_array_destroy() on HashTables with a custom pDestructor is not
+    allowed anymore. User-facing HashTables must have pDestructor = ZVAL_PTR_DTOR
+    or NULL, and must be freed with zend_array_destroy(). Other HashTables can
+    be freed with zend_hash_destroy() + pefree().
+  . Removed ZEND_ACC_PTR_OPS. Attributes of user constants are now stored in
+    the attributes table of the declaring file's main op_array.
+    zend_constant.attributes can therefore be shared.
+    Use zend_constant_attributes_offset() to get the offset of a constant's own attributes.
+    Added zend_get_attribute_str_ex() to look up an attribute at a raw offset.
+  . The following globals have been moved from ext/standard/file.h to
+    php_globals.h, meaning the access macro is now PG() and no longer FG():
+    * auto_detect_line_endings
+    * default_socket_timeout
+    * user_stream_current_filename
+    * stream_wrappers
+    * stream_filters
+    * wrapper_logged_errors
+    * stream_error_state
+    The motivation is to remove cyclic dependencies from PHP, as such it may be
+    possible to omit including ext/standard/file.h to access those globals.
+  . The flock_compat.h header has been moved from the ext/standard/ folder to
+    the main/ folder. The motivation for this change is to remove cyclic
+    dependencies from PHP.
+
+- Removed:
+  . The ZEND_LOG_XOR() macro was removed.
+  . The ZEND_TRUTH() macro was removed.
+  . Removed zend_execute_scripts(). Manually call zend_execute_script() in a
+    loop instead.
+  . Removed ZEND_STATIC_ASSERT(). Use C11 static_assert() directly instead.
+  . Removed zend_atomic.h and the zend_atomic_* types and functions.
+    Use the standard C11 atomic_* types and functions instead.
+  . The zend_error_noreturn_unchecked() function was removed.
+  . The sapi_terminate_process() function was removed.
+  . The sapi_force_http_10() function was removed.
+  . The sapi_get_fd() function was removed.
+  . The sapi_get_target_uid() function was removed.
+  . The sapi_get_target_gid() function was removed.
+  . The sapi_activate_headers_only() function was removed.
+  . The sapi_register_default_post_reader() function was removed. The default
+    POST reader indirection was vestigial. Register POST entries instead.
+  . The php_startup_sapi_content_types() function was removed.
+  . The php_setup_sapi_content_types() function was removed.
+  . Removed zend_hrtime_posix_clock_id. zend_hrtime() always uses
+    CLOCK_MONOTONIC on POSIX platforms.
+  . The INIT_CLASS_ENTRY_INIT_METHODS() macro, which was previously used as
+    part of handling disabled classes, was removed following the removal of
+    the `disable_classes` INI setting in PHP 8.5.
+  . Removed HAVE_NORETURN and HAVE_NORETURN_ALIAS. ZEND_NORETURN is guaranteed
+    to work.
+  . CG(), EG(), PG(), SG(), CWDG(), SIGG(), ZCG(), JIT_G(), INI_SCNG(), PCRE_G()
+    and BG() use native TLS in ZTS builds. The compiler_globals_offset,
+    executor_globals_offset, core_globals_offset, sapi_globals_offset, cwd_globals_offset,
+    zend_signal_globals_offset, accel_globals_offset, jit_globals_offset and
+    ini_scanner_globals_offset symbols have been removed.
+  . php_reserve_tsrm_memory() has been removed.
+
+- Changed:
+  . The signature of zend_is_callable() has been changed to
+    zend_is_callable(const zval *callable, zend_fcall_info_cache *fcc, char **error)
+    from zend_is_callable(const zval *callable, uint32_t check_flags, zend_string **callable_name).
+    This new signature covers the most common parameters used with
+    zend_is_callable_ex().
+
+- Added:
+  . The zend_object_copy() function was added to increases the refcount of a
+    zend_object* and returns it. Allowing more descriptive code rather than
+    doing an assignment followed by GC_ADDREF().
+  . The zend_call_method_if_exists_ex() was added to accepts named parameters
+    and retrieving the callability failure error message.
+  . The zend_accel_restart_hook callback was added. OPcache calls it once a
+    scheduled restart has been carried out and the SHM lock is released, on
+    the thread that carried it out, with the same reason as the
+    zend_accel_schedule_restart_hook callback.
+  . ZEND_IN_RANGE_OF(x, T) was added to check whether the value of an integer
+    x is representable in the integer type T.
+  . ZEND_TYPE_MIN(T) and ZEND_TYPE_MAX(T) were added.
+  . php_post_entries is now exposed as a symbol. Anything replacing POST
+    handlers should use this when switching back to PHP's defaults, rather
+    than having a copy of it.
+
+- Deprecated:
+  . ZEND_LONG_INT_OVFL(), ZEND_LONG_INT_UDFL(), ZEND_LONG_EXCEEDS_INT(),
+    ZEND_LONG_UINT_OVFL(), ZEND_SIZE_T_INT_OVFL(), ZEND_SIZE_T_UINT_OVFL() and
+    the *_CAN_OVFL_* flags were deprecated. Use ZEND_IN_RANGE_OF() instead.
 
 ========================
 2. Build system changes
@@ -62,19 +129,40 @@ PHP 8.7 INTERNALS UPGRADE NOTES
 3. Module changes
 ========================
 
+- Date:
+  . Added php_date_time_duration_create() to create Time\Duration objects
+    without going through the userland API.
+
 - MySQLi:
   . Removed the reverse API. The mysqlnd_reverse_api.h header, the
     MYSQLND_REVERSE_API struct and the functions zval_to_mysqlnd(),
     mysqlnd_reverse_api_register_api() and mysqlnd_reverse_api_get_api_list()
     no longer exist.
 
+- Mysqlnd:
+  . In ZTS builds the values of MYSQLND_STATS are atomic_uint_least64_t and
+    the LOCK_access member was removed. The MYSQLND_INC_STATISTIC*() and
+    MYSQLND_DEC_STATISTIC() macros update them with relaxed atomic additions.
+  . The MYSQLND_STATS_LOCK() and MYSQLND_STATS_UNLOCK() macros were removed.
+    MYSQLND_STATS_UPDATE_VALUE() is now an expression instead of a block.
+
+- Session:
+  . The module_number member of php_ps_globals was removed.
+
 - Standard:
   . php_explode() now takes a HashTable* instead of a zval* to store the
     resulting parts. It already expected the zval* to be IS_ARRAY.
+  . _php_math_basetozval() now returns zend_result instead of void. It throws
+    an exception and returns FAILURE if the input contains invalid characters
+    for the given base.
+  . php_dl() has been removed, use php_load_extension() instead.
 
 ========================
 4. OpCode changes
 ========================
+
+- ZEND_DECLARE_ATTRIBUTED_CONST no longer has an OP_DATA opline.
+  The offset of the constant's attributes in the op_array's attributes table is stored in extended_value.
 
 ========================
 5. SAPI changes
@@ -85,3 +173,12 @@ PHP 8.7 INTERNALS UPGRADE NOTES
   . The force_http_10 method has been removed.
   . The get_fd method has been removed.
   . The get_target_uid and get_target_gid methods have been removed.
+  . The default_post_reader method has been removed.
+
+- Per-thread TSRM resources are now released best-effort at normal thread exit,
+  because native TLS resource destructors can only run on their owning thread and
+  tsrm_shutdown() cannot release them afterwards. Prefer explicitly calling ts_free_thread().
+
+- tsrm_shutdown() and the bundled library-unload hooks automatically disarm
+  thread-exit cleanup. Embedders must stop and join all PHP worker threads
+  before calling tsrm_shutdown() or unloading PHP.

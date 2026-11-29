@@ -630,6 +630,15 @@ class my_mysqli_fake_server_conn
         fprintf(STDERR, "[*] Received: %s\n", bin2hex($data));
     }
 
+    public function read_compressed_packet(): void
+    {
+        $header = $this->read_bytes(7);
+        $compressed_length = ord($header[0]) | (ord($header[1]) << 8) | (ord($header[2]) << 16);
+        $uncompressed_length = ord($header[4]) | (ord($header[5]) << 8) | (ord($header[6]) << 16);
+        $this->read_bytes($compressed_length);
+        fprintf(STDERR, "[*] Received compressed packet: %d bytes, uncompressed length %d\n", $compressed_length, $uncompressed_length);
+    }
+
     public function close()
     {
         fclose($this->conn);
@@ -1185,6 +1194,23 @@ function my_mysqli_test_cached_sha2_switch_unterminated(my_mysqli_fake_server_co
     $conn->read(65536);
 }
 
+function my_mysqli_test_auth_switch_clear_password(my_mysqli_fake_server_conn $conn): void
+{
+    $p = new my_mysqli_fake_packet();
+    $p->packet_length = "2b0000";
+    $p->packet_number = "02";
+    $p->response_code = "fe";
+    $p->auth_plugin_name = bin2hex('mysql_clear_password' . chr(0));
+    // servers always send a fresh scramble with the switch request
+    $p->auth_plugin_data = "473e3f6047257c676c6b55463f49335f686c643100";
+
+    $conn->send_server_greetings();
+    $conn->read();
+    $conn->send($p->to_bytes(), "Auth Switch Request [mysql_clear_password]");
+    $conn->read();
+    $conn->send($conn->packet_generator->server_ok("04")->to_bytes(), "Server OK");
+}
+
 function my_mysqli_test_chg_user_response_empty(my_mysqli_fake_server_conn $conn): void
 {
     $p = $conn->packet_generator->server_ok("01");
@@ -1426,6 +1452,19 @@ function my_mysqli_test_stmt_response_field_len_premature(my_mysqli_fake_server_
 	$packets[1]->orig_name_len = '0c';
 	$conn->send($conn->packets_to_bytes($packets), "Malicious Stmt Prepare items [Field length over-read]");
 	$conn->read(65536);
+}
+
+function my_mysqli_test_compressed_queries(my_mysqli_fake_server_conn $conn): void
+{
+    $conn->send_server_greetings();
+    $conn->read();
+    $conn->send_server_ok();
+    for ($i = 0; $i < 2; $i++) {
+        $conn->read_compressed_packet();
+        $ok = $conn->packet_generator->server_ok("01")->to_bytes();
+        $conn->send(substr(pack('V', strlen($ok)), 0, 3) . "\x01\x00\x00\x00" . $ok, "Compressed Server OK");
+    }
+    $conn->read_compressed_packet();
 }
 
 function run_fake_server(string $test_function, int|string $port = 0): void

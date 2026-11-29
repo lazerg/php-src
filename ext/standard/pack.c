@@ -559,9 +559,12 @@ too_few_args:
 				zend_string *tmp_str;
 				zend_string *str = zval_get_tmp_string(&argv[currentarg++], &tmp_str);
 
-				memset(&ZSTR_VAL(output)[outputpos], (code == 'a' || code == 'Z') ? '\0' : ' ', arg);
-				memcpy(&ZSTR_VAL(output)[outputpos], ZSTR_VAL(str),
-					   (ZSTR_LEN(str) < arg_cp) ? ZSTR_LEN(str) : arg_cp);
+				arg_cp = MIN(ZSTR_LEN(str), arg_cp);
+				if (arg_cp < arg) {
+					memset(&ZSTR_VAL(output)[outputpos + arg_cp],
+						(code == 'a' || code == 'Z') ? '\0' : ' ', arg - arg_cp);
+				}
+				memcpy(&ZSTR_VAL(output)[outputpos], ZSTR_VAL(str), arg_cp);
 
 				outputpos += arg;
 				zend_tmp_string_release(tmp_str);
@@ -800,7 +803,7 @@ PHP_FUNCTION(unpack)
 
 
 	if (offset < 0 || offset > inputlen) {
-		zend_argument_value_error(3, "must be contained in argument #2 ($data)");
+		zend_argument_value_error(3, "must be contained in argument #2 ($string)");
 		RETURN_THROWS();
 	}
 
@@ -840,7 +843,7 @@ PHP_FUNCTION(unpack)
 				long tmp = strtol(format, NULL, 10);
 				/* There is not strtoi. We have to check the range ourselves.
 				 * With 32-bit long the INT_{MIN,MAX} are useless because long == int, but with 64-bit they do limit us to 32-bit. */
-				if (errno || tmp < INT_MIN || tmp > INT_MAX) {
+				if (errno || !ZEND_IN_RANGE_OF(tmp, int)) {
 					php_error_docref(NULL, E_WARNING, "Type %c: integer overflow", type);
 					zend_array_destroy(Z_ARR_P(return_value));
 					RETURN_FALSE;
@@ -1032,6 +1035,11 @@ PHP_FUNCTION(unpack)
 
 		/* Do actual unpacking */
 		for (i = 0; i != repetitions; i++ ) {
+
+			/* Each repetition costs a name and a value, so stop once over the limit. */
+			if (ZEND_HAS_OOM()) {
+				RETURN_OOM();
+			}
 
 			if (size != 0 && size != -1 && INT_MAX - size + 1 < inputpos) {
 				php_error_docref(NULL, E_WARNING, "Type %c: integer overflow", type);
@@ -1257,7 +1265,7 @@ PHP_FUNCTION(unpack)
 						if (type == 'l') {
 							v = (int32_t) x;
 						} else {
-							v = x;
+							v = (zend_long) x;
 						}
 
 						ZVAL_LONG(&val, v);
