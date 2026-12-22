@@ -13684,7 +13684,7 @@ static int zend_jit_assign_dim_op(zend_jit_ctx   *jit,
 
 	if (op1_info & (MAY_BE_ANY-(MAY_BE_NULL|MAY_BE_ARRAY))) {
 		binary_op_type binary_op;
-		ir_ref arg2;
+		ir_ref arg2, arg3;
 
 		if (if_type) {
 			ir_IF_FALSE_cold(if_type);
@@ -13696,14 +13696,29 @@ static int zend_jit_assign_dim_op(zend_jit_ctx   *jit,
 		} else if (opline->op2_type == IS_CONST && Z_EXTRA_P(RT_CONSTANT(opline, opline->op2)) == ZEND_EXTRA_VALUE) {
 			ZEND_ASSERT(Z_MODE(op2_addr) == IS_CONST_ZVAL);
 			arg2 = ir_CONST_ADDR(Z_ZV(op2_addr) + 1);
+		} else if (Z_MODE(op2_addr) == IS_REG) {
+			zend_jit_addr real_addr = ZEND_ADDR_MEM_ZVAL(ZREG_FP, opline->op2.var);
+			if (!zend_jit_spill_store_inv(jit, op2_addr, real_addr, op2_info)) {
+				return 0;
+			}
+			arg2 = jit_ZVAL_ADDR(jit, real_addr);
 		} else {
 			arg2 = jit_ZVAL_ADDR(jit, op2_addr);
+		}
+		if (Z_MODE(op3_addr) == IS_REG) {
+			zend_jit_addr real_addr = ZEND_ADDR_MEM_ZVAL(ZREG_FP, (opline+1)->op1.var);
+			if (!zend_jit_spill_store_inv(jit, op3_addr, real_addr, op1_data_info)) {
+				return 0;
+			}
+			arg3 = jit_ZVAL_ADDR(jit, real_addr);
+		} else {
+			arg3 = jit_ZVAL_ADDR(jit, op3_addr);
 		}
 		binary_op = get_binary_op(opline->extended_value);
 		ir_CALL_4(IR_VOID, ir_CONST_FC_FUNC(zend_jit_assign_dim_op_helper),
 			jit_ZVAL_ADDR(jit, op1_addr),
 			arg2,
-			jit_ZVAL_ADDR(jit, op3_addr),
+			arg3,
 			ir_CONST_FC_FUNC(binary_op));
 		ir_END_list(end_inputs);
 	}
